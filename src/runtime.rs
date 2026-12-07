@@ -1,164 +1,276 @@
-// Accessed only from the hook thread. Snapshot copies leave no Rust borrow
-// alive across SendInput (which can reenter a low-level keyboard hook).
-use std::cell::Cell;
-use crate::engine::{Pair, Plan};
+//! Input-thread state. The model and acceptance by the OS are separate.
+use crate::engine::{Mode, Pair, Plan};
 
-#[cfg(not(test))]
-extern "C" { fn deliver(edges: *const i16, count: u32) -> u32; }
-#[cfg(test)]
-unsafe fn deliver(edges: *const i16, count: u32) -> u32 {
-    mock::output(std::slice::from_raw_parts(edges, count as usize))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub scan: u8,
+    pub up: bool,
 }
+impl Edge {
+    pub const EMPTY: Self = Self::new(0, true);
+    pub const fn new(scan: u8, up: bool) -> Self {
+        Self { scan, up }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Bindings {
+    pub scans: [u8; 4],
+    pub modes: [Mode; 2],
+}
+impl Default for Bindings {
+    fn default() -> Self {
+        Self {
+            scans: [30, 32, 17, 31],
+            modes: [Mode::Last; 2],
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-struct Worker {
-    pairs: [Pair;2], scans: [u8;4], modes: [u8;2], barrier: u8,
+pub struct Batch {
+    pub edges: [Edge; 2],
+    pub len: usize,
+    pub possibly_down: u8,
+}
+
+pub enum Action {
+    Pass,
+    Suppress,
+    Send(Batch),
+}
+
+#[derive(Default)]
+pub struct State {
+    pub bindings: Bindings,
+    pairs: [Pair; 2],
+    pub barrier: u8,
     debt: u128,
 }
-thread_local! {
-    static WORK: Cell<Worker> = const { Cell::new(Worker {
-        pairs:[Pair {state:0};2], scans:[30,32,17,31], modes:[1,1],
-        barrier:0, debt:0
-    }) };
-}
 
-// Only uncertain releases are retained after API failures, never replay a down.
-fn flush(w: &mut Worker) -> bool {
-    let mut batch = [0i16; 128];
-    let mut n=0;
-    let mut left=w.debt;
-    while left!=0 {
-        let i=left.trailing_zeros();
-        batch[n]=-(i as i16); n+=1; left &= left-1;
+impl State {
+    pub fn physical(&self) -> u8 {
+        self.pairs[0].physical() | (self.pairs[1].physical() << 2)
     }
-    if n==0 {return true;}
-    let sent=unsafe {deliver(batch.as_ptr(),n as u32)} as usize;
-    for &edge in batch.iter().take(sent.min(n)) {w.debt &= !(1u128<<(-edge as u32));}
-    sent==n
-}
+    pub fn has_debt(&self) -> bool {
+        self.debt != 0
+    }
+    pub fn index(&self, scan: u32) -> Option<usize> {
+        self.bindings
+            .scans
+            .iter()
+            .position(|k| u32::from(*k) == scan)
+    }
 
-#[no_mangle] pub extern "C" fn core_physical() -> u8 {
-    let w=WORK.get(); w.pairs[0].physical() | (w.pairs[1].physical()<<2)
-}
-#[no_mangle] pub extern "C" fn core_barrier() -> u8 { WORK.get().barrier }
-#[no_mangle] pub extern "C" fn core_clear_bit(i:u32) {
-    if i<4 {let mut w=WORK.get();w.barrier &= !(1<<i);WORK.set(w);}
-}
-#[no_mangle] pub extern "C" fn core_reset(mask:u8, allow_send:bool) -> bool {
-    let mut w=WORK.get();
-    for g in 0..2 {
-        let releases=w.pairs[g].reset(w.modes[g]);
-        for side in 0..2 {
-            if releases & (1<<side)!=0 {w.debt |= 1u128<<w.scans[g*2+side];}
+    pub fn edge(&mut self, index: usize, up: bool, armed: bool) -> Action {
+        let bit = 1 << index;
+        if up {
+            self.barrier &= !bit;
+        }
+        let group = index / 2;
+        let mode = self.bindings.modes[group];
+        if mode == Mode::Off {
+            return Action::Pass;
+        }
+        if !armed || self.barrier != 0 || self.has_debt() {
+            if !up {
+                self.barrier |= bit;
+            }
+            return Action::Pass;
+        }
+        let pair = &mut self.pairs[group];
+        let old = pair.output(mode);
+        match pair.next(index % 2, up, mode) {
+            Plan::Pass => Action::Pass,
+            Plan::Eat => Action::Suppress,
+            Plan::Emit { release, press } => {
+                let mut edges = [Edge::EMPTY; 2];
+                let mut len = 0;
+                for (bits, keyup) in [(release, true), (press, false)] {
+                    if bits != 0 {
+                        edges[len] = Edge::new(
+                            self.bindings.scans[2 * group + bits.trailing_zeros() as usize],
+                            keyup,
+                        );
+                        len += 1;
+                    }
+                }
+                let possibly_down =
+                    ((old | pair.output(mode)) << (2 * group)) | if up { 0 } else { bit };
+                Action::Send(Batch {
+                    edges,
+                    len,
+                    possibly_down,
+                })
+            }
         }
     }
-    w.barrier=mask;
-    let ok=allow_send && flush(&mut w);
-    WORK.set(w);
-    ok
-}
-#[no_mangle] pub extern "C" fn core_retry() -> bool {
-    let mut w=WORK.get(); let ok=flush(&mut w);WORK.set(w);ok
-}
-#[no_mangle] pub extern "C" fn core_config(word:u64) {
-    let mut w=WORK.get();
-    for i in 0..4 {w.scans[i]=((word>>(8*i))&127) as u8;}
-    for g in 0..2 {w.modes[g]=((word>>(32+2*g))&3) as u8;}
-    WORK.set(w);
-}
-// 0 = pass, 1 = suppress, -1 = injection failure and disarm. The native
-// prefilter passes only configured scan indices. No heap or UI callback here.
-#[no_mangle] pub extern "C" fn core_edge(index:u32, up:bool) -> i32 {
-    std::panic::catch_unwind(|| process_edge(index,up)).unwrap_or(-1)
-}
-fn process_edge(index:u32, up:bool) -> i32 {
-    if index>=4 {return 0;}
-    let i=index as usize; let g=i/2;
-    let mut w=WORK.get();
-    if w.barrier!=0 {
-        if up {w.barrier &= !(1<<i);} else {w.barrier |= 1<<i;}
-        WORK.set(w);return 0;
+
+    fn remember(&mut self, mask: u8) {
+        for (i, scan) in self.bindings.scans.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                self.debt |= 1u128 << scan;
+            }
+        }
     }
-    let old=w.pairs[g];
-    let action=w.pairs[g].next(i%2,up,w.modes[g]);
-    match action {
-        Plan::Pass => {WORK.set(w);0}
-        Plan::Eat => {WORK.set(w);1}
-        Plan::Emit{release,press} => {
-            let mut edges=[0i16;2];let mut n=0;
-            for (bits,sign) in [(release,-1i16),(press,1i16)] {
-                for side in 0..2 {
-                    if bits & (1<<side)!=0 {edges[n]=sign*i16::from(w.scans[g*2+side]);n+=1;}
-                }
+    pub fn failed(&mut self, possibly_down: u8, held: u8) {
+        self.remember(possibly_down);
+        self.reset(held);
+    }
+    pub fn reset(&mut self, held: u8) {
+        let a = self.pairs[0].reset(self.bindings.modes[0]);
+        let b = self.pairs[1].reset(self.bindings.modes[1]);
+        self.remember(a | (b << 2));
+        self.set_held(held);
+    }
+    pub fn set_held(&mut self, held: u8) {
+        let active = self
+            .bindings
+            .modes
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (i, mode)| {
+                mask | if *mode == Mode::Off { 0 } else { 3 << (2 * i) }
+            });
+        self.barrier = held & active;
+    }
+    pub fn releases(&self, batch: &mut [Edge; 128]) -> usize {
+        let mut bits = self.debt;
+        let mut len = 0;
+        while bits != 0 {
+            batch[len] = Edge::new(bits.trailing_zeros() as u8, true);
+            len += 1;
+            bits &= bits - 1;
+        }
+        len
+    }
+    pub fn acknowledge(&mut self, batch: &[Edge], accepted: usize) {
+        // A short result reports only a count. Keep uncertain key-ups safe to retry.
+        if accepted == batch.len() {
+            for edge in batch {
+                self.debt &= !(1u128 << edge.scan);
             }
-            WORK.set(w);
-            let sent=unsafe {deliver(edges.as_ptr(),n as u32)} as usize;
-            if sent==n {return 1;}
-            // The input that triggered this transition will pass through. Clear
-            // both possible output states at the next safe recovery boundary.
-            for s in 0..2 {
-                let possible=old.output(w.modes[g]) | w.pairs[g].output(w.modes[g]) | (1<<(i%2));
-                if possible & (1<<s)!=0 {w.debt |= 1u128<<w.scans[g*2+s];}
-            }
-            WORK.set(w);-1
         }
     }
 }
 
 #[cfg(test)]
-mod mock {
+mod tests {
     use super::*;
-    use std::cell::RefCell;
-    thread_local! {
-        static LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
-        static DOWN: Cell<u128> = const { Cell::new(0) };
-        static BATCHES: RefCell<Vec<Vec<i16>>> = const { RefCell::new(Vec::new()) };
-    }
-    fn delivered(edge:i16) {
-        let bit=1u128<<edge.unsigned_abs();
-        DOWN.set(if edge>0 {DOWN.get()|bit} else {DOWN.get()&!bit});
-    }
-    pub fn output(edges:&[i16])->u32{
-        BATCHES.with(|b|b.borrow_mut().push(edges.to_vec()));
-        let count=LIMIT.get().min(edges.len());
-        for &edge in &edges[..count]{delivered(edge);}
-        count as u32
-    }
-    fn key(i:u32,up:bool)->i32{
-        let result=core_edge(i,up);
-        if result<=0 {
-            let code=[30,32,17,31][i as usize];
-            delivered(if up{-code}else{code});
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+        hint::black_box,
+    };
+
+    struct Counting;
+    thread_local! { static ALLOCS: Cell<Option<usize>> = const { Cell::new(None) }; }
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = ALLOCS.try_with(|count| {
+                if let Some(value) = count.get() {
+                    count.set(Some(value + 1));
+                }
+            });
+            System.alloc(layout)
         }
-        result
-    }
-    fn init(){
-        LIMIT.set(usize::MAX);
-        core_reset(0,true);
-        core_config(30|(32<<8)|(17<<16)|(31<<24)|(1<<32)|(1<<34));
-        DOWN.set(0);BATCHES.with(|b|b.borrow_mut().clear());
-    }
-    #[test] fn missing_release_and_desktop_debt(){
-        init();key(0,false);key(1,false);
-        assert_eq!(DOWN.get(),1<<32);
-        assert!(!core_reset(3,false));   // Physical release missed on another desktop.
-        assert_eq!(DOWN.get(),1<<32);
-        assert!(core_retry()); assert_eq!(DOWN.get(),0);
-        key(1,true);key(0,true);assert_eq!(core_barrier(),0);
-        key(0,false);assert_eq!(DOWN.get(),1<<30);
-    }
-    #[test] fn partial_send_and_independent_axes(){
-        for n in [0,1] {
-            init();key(0,false);key(2,false);
-            LIMIT.set(n);assert_eq!(key(1,false),-1);
-            core_reset(7,false);LIMIT.set(usize::MAX);assert!(core_retry());
-            assert_eq!(DOWN.get(),0);
-            BATCHES.with(|b| assert_eq!(b.borrow()[0],vec![-30,32]));
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
         }
     }
-    #[test] fn repeat_and_inactive_release(){
-        init();key(0,false);key(1,false);assert_eq!(key(0,false),1);
-        assert_eq!(key(0,true),1);key(1,true);
-        BATCHES.with(|b|assert_eq!(b.borrow().len(),1));
-        assert_eq!(DOWN.get(),0);
+
+    #[test]
+    fn zero_or_partial_replacement_clears_all_possibly_held_output() {
+        for accepted in [0, 1] {
+            let mut s = State::default();
+            let Action::Pass = s.edge(2, false, true) else {
+                panic!("W must pass")
+            };
+            let Action::Pass = s.edge(0, false, true) else {
+                panic!("A must pass")
+            };
+            let Action::Send(replacement) = s.edge(1, false, true) else {
+                panic!("swap required")
+            };
+            assert_eq!(
+                // The two records are delivered as one ordered batch.
+                replacement.edges,
+                [Edge::new(30, true), Edge::new(32, false)]
+            );
+            assert_eq!(replacement.len, 2);
+            // Model the output of the accepted prefix followed by fail-open D-down.
+            let mut delivered = (1u128 << 17) | (1 << 30);
+            for edge in &replacement.edges[..accepted] {
+                if edge.up {
+                    delivered &= !(1 << edge.scan);
+                } else {
+                    delivered |= 1 << edge.scan;
+                }
+            }
+            delivered |= 1 << 32;
+            s.failed(replacement.possibly_down, 7);
+            assert_eq!(s.physical(), 0);
+            let mut releases = [Edge::EMPTY; 128];
+            let n = s.releases(&mut releases);
+            assert_eq!(
+                &releases[..n],
+                &[
+                    Edge::new(17, true),
+                    Edge::new(30, true),
+                    Edge::new(32, true)
+                ]
+            );
+            s.acknowledge(&releases[..n], 1);
+            assert!(s.has_debt());
+            for edge in &releases[..n] {
+                delivered &= !(1 << edge.scan);
+            }
+            s.acknowledge(&releases[..n], n);
+            assert!(!s.has_debt());
+            assert_eq!(delivered, 0);
+        }
+    }
+
+    #[test]
+    fn off_pair_does_not_block_active_pair() {
+        let mut s = State::default();
+        s.bindings.modes[1] = Mode::Off;
+        s.set_held(4);
+        assert!(matches!(s.edge(0, false, true), Action::Pass));
+        assert!(matches!(s.edge(1, false, true), Action::Send(_)));
+        assert_eq!(s.physical(), 3);
+    }
+
+    #[test]
+    fn physical_barrier_exits_after_release() {
+        let mut s = State::default();
+        s.set_held(1);
+        assert!(matches!(s.edge(1, false, true), Action::Pass));
+        assert!(matches!(s.edge(0, true, true), Action::Pass));
+        assert!(matches!(s.edge(1, true, true), Action::Pass));
+        assert_eq!(s.barrier, 0);
+        assert_eq!(s.physical(), 0);
+    }
+
+    #[test]
+    fn state_transition_uses_no_heap() {
+        let mut s = State::default();
+        ALLOCS.set(Some(0));
+        for _ in 0..100_000 {
+            black_box(s.index(57));
+            for (i, up) in [
+                (0, false),
+                (0, false),
+                (1, false),
+                (1, false),
+                (1, true),
+                (0, true),
+            ] {
+                black_box(s.edge(black_box(i), black_box(up), true));
+            }
+        }
+        assert_eq!(ALLOCS.replace(None), Some(0));
     }
 }
