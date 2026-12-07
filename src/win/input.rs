@@ -89,6 +89,10 @@ pub static KEYBOARDS: AtomicU32 = AtomicU32::new(0);
 pub static RESETS: AtomicU64 = AtomicU64::new(0);
 pub static INSTALLS: AtomicU64 = AtomicU64::new(0);
 pub static DELIVERY_ERRORS: AtomicU64 = AtomicU64::new(0);
+pub static FIXTURE_SEEN: AtomicU64 = AtomicU64::new(0);
+pub static FIXTURE_LAST_FLAGS: AtomicU32 = AtomicU32::new(0);
+pub static FIXTURE_LAST_MARKER: AtomicU64 = AtomicU64::new(0);
+thread_local! { static FIXTURE_THREAD: Cell<bool> = const { Cell::new(false) }; }
 pub static FIXTURE_SAMPLE: AtomicU64 = AtomicU64::new(0);
 pub static FIXTURE_DURATION: AtomicI64 = AtomicI64::new(0);
 const SAMPLE_CAPACITY: usize = 512;
@@ -591,6 +595,11 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     }
     // Windows owns the structure while HC_ACTION is in progress.
     let key = &*(lp as *const KBDLLHOOKSTRUCT);
+    if FIXTURE_THREAD.get() {
+        FIXTURE_LAST_FLAGS.store(key.flags, Relaxed);
+        FIXTURE_LAST_MARKER.store(key.dwExtraInfo as u64, Relaxed);
+        FIXTURE_SEEN.fetch_add(1, Release);
+    }
     let injected = key.flags & LLKHF_INJECTED != 0;
     if injected && key.dwExtraInfo != FIXTURE {
         return CallNextHookEx(null_mut(), code, wp, lp);
@@ -976,6 +985,7 @@ unsafe fn worker_main(
             fixture,
         }))
     });
+    FIXTURE_THREAD.set(fixture);
     refresh(true, false);
     if ready.send((window as isize, GetCurrentThreadId())).is_ok() {
         let mut msg = MSG::default();

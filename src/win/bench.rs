@@ -1,6 +1,9 @@
 use super::{
     frequency,
-    input::{self, Status, Worker, FIXTURE, FIXTURE_DURATION, FIXTURE_SAMPLE, OWN},
+    input::{
+        self, Status, Worker, FIXTURE, FIXTURE_DURATION, FIXTURE_LAST_FLAGS, FIXTURE_LAST_MARKER,
+        FIXTURE_SAMPLE, FIXTURE_SEEN, OWN,
+    },
     module, qpc, wide,
 };
 use crate::{config::Config, engine::Mode, runtime::Edge};
@@ -97,6 +100,9 @@ struct Row {
     delivered: Option<i64>,
     received: usize,
     ok: bool,
+    hook_events: u64,
+    hook_last: Option<(u32, u64)>,
+    actual: String,
 }
 
 impl Row {
@@ -108,7 +114,7 @@ impl Row {
         };
         writeln!(
             out,
-            "{},{},{},{:02X},{},{},{},{},{}",
+            "{},{},{},{:02X},{},{},{},{},{},{},{},{},{}",
             self.case,
             self.trial,
             self.step,
@@ -117,9 +123,31 @@ impl Row {
             micros(self.callback),
             micros(self.delivered),
             self.received,
-            self.ok
+            self.ok,
+            self.hook_events,
+            self.hook_last
+                .map_or(String::new(), |(flags, _)| format!("{flags:02X}")),
+            self.hook_last
+                .map_or(String::new(), |(_, marker)| format!("{marker:X}")),
+            self.actual
         )
     }
+}
+
+fn trace(events: &[Event]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            let kind = match event.origin {
+                Origin::Stimulus => "stimulus",
+                Origin::Socd => "socd",
+                Origin::Other => "other",
+            };
+            let direction = if event.edge.up { "up" } else { "down" };
+            format!("{kind}:{:02X}-{direction}", event.edge.scan)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 struct Step {
@@ -168,6 +196,7 @@ unsafe fn exercise(
             return Ok(None);
         }
         let count = FIXTURE_SAMPLE.load(Ordering::Acquire);
+        let seen = FIXTURE_SEEN.load(Ordering::Acquire);
         let started = qpc();
         touched[step.edge.scan as usize] = !step.edge.up;
         let sent = input::stimulus(step.edge, FIXTURE);
@@ -177,18 +206,26 @@ unsafe fn exercise(
             });
         }
         let still_focused = pump(hwnd);
-        let (received, duration, actual) = RECEIVED.with_borrow_mut(|r| {
+        let (received, duration, correct, actual) = RECEIVED.with_borrow_mut(|r| {
             let duration = r.last().map(|event| event.time - started);
             let actual = r
                 .iter()
                 .map(|event| (event.edge, event.origin))
                 .eq(step.expected.iter().copied());
+            let detail = trace(r);
             let n = r.len();
             r.clear();
-            (n, duration, actual)
+            (n, duration, actual, detail)
         });
         let sampled = FIXTURE_SAMPLE.load(Ordering::Acquire).wrapping_sub(count);
-        let step_ok = sent && actual && sampled == u64::from(callback);
+        let hook_events = FIXTURE_SEEN.load(Ordering::Acquire).wrapping_sub(seen);
+        let hook_last = (hook_events != 0).then(|| {
+            (
+                FIXTURE_LAST_FLAGS.load(Ordering::Relaxed),
+                FIXTURE_LAST_MARKER.load(Ordering::Relaxed),
+            )
+        });
+        let step_ok = sent && correct && sampled == u64::from(callback);
         Row {
             case,
             trial,
@@ -198,6 +235,9 @@ unsafe fn exercise(
             delivered: duration,
             received,
             ok: step_ok,
+            hook_events,
+            hook_last,
+            actual,
         }
         .output(out)?;
         ok &= step_ok;
@@ -225,7 +265,7 @@ unsafe fn run_inner(path: &Path, benchmark: bool) -> std::io::Result<i32> {
     let mut out = File::create(path)?;
     writeln!(
         out,
-        "case,trial,step,scan,edge,callback_us,delivery_us,received,ok"
+        "case,trial,step,scan,edge,callback_us,delivery_us,received,ok,hook_events,hook_flags,hook_marker,actual"
     )?;
     let name = wide("SOCDDesk.SelfTest");
     let class = WNDCLASSW {
@@ -330,24 +370,30 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
     let off = wait(h, Duration::from_millis(500), || {
         Status::current() == Status::Off && RECEIVED.with_borrow(|r| !r.is_empty())
     });
-    let count = RECEIVED.with_borrow_mut(|r| {
+    let (release_ok, count, actual, delivered) = RECEIVED.with_borrow_mut(|r| {
         let count = r.len();
-        ok &= off
+        let correct = off
             && r.iter()
                 .map(|e| (e.edge, e.origin))
                 .eq([(Edge::new(d, true), Origin::Socd)]);
+        let actual = trace(r);
+        let delivered = r.last().map(|event| event.time - started);
         r.clear();
-        count
+        (correct, count, actual, delivered)
     });
+    ok &= release_ok;
     Row {
         case: "disable_release",
         trial: 0,
         step: 0,
         input: Edge::new(d, true),
         callback: None,
-        delivered: (count > 0).then(|| qpc() - started),
+        delivered,
         received: count,
-        ok: off && count == 1,
+        ok: release_ok,
+        hook_events: 0,
+        hook_last: None,
+        actual,
     }
     .output(out)?;
     check!("off_releases", 0, &[pass(d, true), pass(a, true)], false);
