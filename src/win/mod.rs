@@ -1,6 +1,7 @@
 mod bench;
 mod input;
 mod layout;
+mod monitor;
 mod paint;
 mod settings;
 mod ui;
@@ -120,6 +121,11 @@ pub fn run() -> i32 {
             }
             bench::run(&path, arg == "--bench")
         }
+        Some(arg) if arg == "--input-monitor" => args
+            .next()
+            .and_then(|pid| pid.to_str()?.parse().ok())
+            .filter(|_| args.next().is_none())
+            .map_or(2, monitor::run),
         _ => 2,
     }
 }

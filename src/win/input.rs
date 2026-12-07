@@ -1,5 +1,9 @@
 //! Owns Win32 input policy, keyboard hook and delivery on one message-loop thread.
-use super::{inspect, module, own_level, qpc, wide};
+use super::{
+    inspect, module,
+    monitor::{Monitor, Topology, RAW_DEVICE, RAW_KEY},
+    own_level, qpc, wide,
+};
 use crate::{
     config::Config,
     engine::Mode,
@@ -21,11 +25,7 @@ use windows_sys::Win32::{
     System::{
         RemoteDesktop::*, StationsAndDesktops::*, SystemInformation::GetTickCount, Threading::*,
     },
-    UI::{
-        Accessibility::*,
-        Input::{KeyboardAndMouse::*, *},
-        WindowsAndMessaging::*,
-    },
+    UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const _: () = assert!(size_of::<KBDLLHOOKSTRUCT>() == 24);
@@ -151,6 +151,7 @@ pub struct Worker {
     thread_id: u32,
     tx: mpsc::Sender<Profile>,
     thread: Option<JoinHandle<bool>>,
+    monitor: Option<Monitor>,
 }
 impl Worker {
     pub fn start(cfg: &Config, notify: HWND, fixture: bool) -> Option<Self> {
@@ -165,11 +166,18 @@ impl Worker {
             .spawn(move || unsafe { worker_main(profile, rx, ready, ui as HWND, fixture) })
             .ok()?;
         let (window, thread_id) = result.recv().ok()?;
+        let window = window as HWND;
+        let monitor = if fixture {
+            None
+        } else {
+            Monitor::start(window)
+        };
         Some(Self {
-            window: window as HWND,
+            window,
             thread_id,
             tx,
             thread: Some(thread),
+            monitor,
         })
     }
 
@@ -192,41 +200,14 @@ impl Worker {
                 PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
             }
         }
-        thread.join().unwrap_or(false)
+        let flushed = thread.join().unwrap_or(false);
+        self.monitor.take();
+        flushed
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-enum Topology {
-    #[default]
-    Unknown,
-    Empty,
-    Single(usize),
-    Ambiguous(u32),
-}
-
-fn classify_keyboards(entries: impl IntoIterator<Item = (u32, usize)>) -> Topology {
-    let mut handles = Vec::new();
-    for (kind, handle) in entries {
-        if kind != RIM_TYPEKEYBOARD {
-            continue;
-        }
-        if handle == 0 {
-            return Topology::Unknown;
-        }
-        handles.push(handle);
-    }
-    handles.sort_unstable();
-    handles.dedup();
-    match handles.as_slice() {
-        [] => Topology::Empty,
-        [handle] => Topology::Single(*handle),
-        _ => Topology::Ambiguous(handles.len() as u32),
     }
 }
 
@@ -374,29 +355,6 @@ pub unsafe fn current_down(bindings: Bindings, foreground: HWND) -> u8 {
                 mask
             }
         })
-}
-
-unsafe fn topology() -> Topology {
-    for _ in 0..3 {
-        let mut size = 0;
-        let stride = size_of::<RAWINPUTDEVICELIST>() as u32;
-        if GetRawInputDeviceList(null_mut(), &mut size, stride) != 0 || size > 4096 {
-            return Topology::Unknown;
-        }
-        if size == 0 {
-            return Topology::Empty;
-        }
-        let mut list = vec![RAWINPUTDEVICELIST::default(); size as usize];
-        let count = GetRawInputDeviceList(list.as_mut_ptr(), &mut size, stride);
-        if count != u32::MAX && count as usize <= list.len() {
-            return classify_keyboards(
-                list[..count as usize]
-                    .iter()
-                    .map(|d| (d.dwType, d.hDevice as usize)),
-            );
-        }
-    }
-    Topology::Unknown
 }
 
 unsafe fn send_batch<const N: usize>(edges: &[Edge], marker: usize) -> usize {
@@ -710,43 +668,33 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     result
 }
 
-unsafe fn read_raw(param: LPARAM) {
-    let mut raw = RAWINPUT::default();
-    let mut size = size_of::<RAWINPUT>() as u32;
-    let bytes = GetRawInputData(
-        param as HRAWINPUT,
-        RID_INPUT,
-        (&mut raw as *mut RAWINPUT).cast(),
-        &mut size,
-        size_of::<RAWINPUTHEADER>() as u32,
-    );
-    if bytes == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD || raw.header.hDevice.is_null() {
-        return;
-    }
-    let key = raw.data.keyboard;
+unsafe fn raw_key(device: usize, event: usize) {
+    let time = (event >> 32) as u32;
+    let flags = (event >> 16) as u16;
+    let scan = event as u16;
     let mut missing = false;
     let known = with_context(|c| {
         if c.fixture || !c.desktop {
             return true;
         }
         if let Topology::Single(h) = c.topology {
-            if h != raw.header.hDevice as usize {
+            if h != device {
                 return false;
             }
         } else {
             return true;
         }
         if !c.hook.is_null() {
-            let (settle, removed) = c.health.raw(c.epoch, GetMessageTime() as u32);
+            let (settle, removed) = c.health.raw(c.epoch, time);
             missing = removed;
             if settle {
                 c.health_later();
             }
         }
-        if key.Flags & (RI_KEY_E0 | RI_KEY_E1) as u16 == 0 {
-            if let Some(i) = c.input.index(u32::from(key.MakeCode)) {
+        if flags & (RI_KEY_E0 | RI_KEY_E1) as u16 == 0 {
+            if let Some(i) = c.input.index(u32::from(scan)) {
                 let bit = 1 << i;
-                if key.Flags & RI_KEY_BREAK as u16 != 0 {
+                if flags & RI_KEY_BREAK as u16 != 0 {
                     c.raw_held &= !bit;
                     c.raw_up |= bit;
                     if (c.observed | c.input.physical() | c.input.barrier) & bit != 0 {
@@ -763,13 +711,9 @@ unsafe fn read_raw(param: LPARAM) {
     .unwrap_or(true);
     if !known {
         with_context(|c| {
-            c.topology = match topology() {
-                Topology::Single(h) if h != raw.header.hDevice as usize => Topology::Unknown,
-                next => next,
-            };
+            c.topology = Topology::Unknown;
         });
         refresh(true, false);
-        with_context(|c| c.retry_later());
     } else if missing {
         with_context(|c| {
             c.hook_unresponsive = true;
@@ -800,14 +744,19 @@ unsafe extern "system" fn event(
 
 unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_INPUT => read_raw(l),
-        WM_INPUT_DEVICE_CHANGE => {
+        RAW_KEY => {
+            raw_key(l as usize, w);
+            return 0;
+        }
+        RAW_DEVICE => {
             let changed = with_context(|c| {
-                let next = if c.raw_ok {
-                    topology()
-                } else {
-                    Topology::Unknown
+                let next = match w {
+                    1 => Topology::Empty,
+                    2 if l != 0 => Topology::Single(l as usize),
+                    3 if l > 1 => Topology::Ambiguous(l as u32),
+                    _ => Topology::Unknown,
                 };
+                c.raw_ok = next != Topology::Unknown;
                 let changed = next != c.topology;
                 c.topology = next;
                 if changed {
@@ -891,9 +840,6 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             KillTimer(h, w);
             let replace = with_context(|c| {
                 c.retry_pending = false;
-                if c.raw_ok && c.topology == Topology::Unknown {
-                    c.topology = topology();
-                }
                 c.stale
             })
             .unwrap_or(false);
@@ -944,16 +890,6 @@ unsafe fn worker_main(
         UnregisterClassW(name.as_ptr(), module());
         return false;
     }
-    let device = RAWINPUTDEVICE {
-        usUsagePage: 1,
-        usUsage: 6,
-        dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-        hwndTarget: window,
-    };
-    // The injected fixture tests the hook and delivery. Raw keyboard
-    // registration suppresses those callbacks on the tested Windows builds.
-    let raw_ok =
-        !fixture && RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
     let wts_ok = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != 0;
     let focus = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
@@ -987,15 +923,11 @@ unsafe fn worker_main(
             hook_unresponsive: false,
             target: null_mut(),
             policy: Status::Starting,
-            topology: if raw_ok {
-                topology()
-            } else {
-                Topology::Unknown
-            },
+            topology: Topology::Unknown,
             wts_ok,
             focus_ok: !focus.is_null(),
             desktop_ok: !desktop_hook.is_null(),
-            raw_ok,
+            raw_ok: false,
             session: true,
             suspended: false,
             desktop: false,
@@ -1036,14 +968,6 @@ unsafe fn worker_main(
     }
     KillTimer(window, TIMER_HEALTH);
     KillTimer(window, TIMER_RETRY);
-    if raw_ok {
-        let remove = RAWINPUTDEVICE {
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: null_mut(),
-            ..device
-        };
-        RegisterRawInputDevices(&remove, 1, size_of::<RAWINPUTDEVICE>() as u32);
-    }
     if wts_ok {
         WTSUnRegisterSessionNotification(window);
     }
@@ -1062,6 +986,8 @@ unsafe fn worker_main(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::win::monitor::classify_keyboards;
+    use windows_sys::Win32::UI::Input::{RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
     #[test]
     fn old_raw_backlog_cannot_confirm_removed_hook() {
         let mut health = Health::default();
