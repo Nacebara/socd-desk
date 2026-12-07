@@ -112,27 +112,48 @@ pub unsafe fn theme(h: HWND) {
 
 pub unsafe fn fonts(h: HWND) {
     let dpi = GetDpiForWindow(h).max(96) as i32;
-    let face = wide("Segoe UI");
+    let dc = GetDC(h);
     let new_font = |px: i32, weight| {
-        CreateFontW(
-            -(px * dpi / 96),
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            OUT_DEFAULT_PRECIS as u32,
-            CLIP_DEFAULT_PRECIS as u32,
-            CLEARTYPE_QUALITY as u32,
-            DEFAULT_PITCH as u32,
-            face.as_ptr(),
-        )
+        let create = |face: &str| {
+            let face = wide(face);
+            CreateFontW(
+                -(px * dpi / 96),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_TT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                DEFAULT_PITCH as u32,
+                face.as_ptr(),
+            )
+        };
+        let font = create("Segoe UI");
+        if !font.is_null() && !dc.is_null() {
+            let previous = SelectObject(dc, font);
+            let mut metric = TEXTMETRICW::default();
+            let italic = GetTextMetricsW(dc, &mut metric) != 0 && metric.tmItalic != 0;
+            SelectObject(dc, previous);
+            if italic {
+                let plain = create("Tahoma");
+                if !plain.is_null() {
+                    DeleteObject(font);
+                    return plain;
+                }
+            }
+        }
+        font
     };
     let font = new_font(14, FW_NORMAL as i32);
     let title = new_font(22, FW_SEMIBOLD as i32);
+    if !dc.is_null() {
+        ReleaseDC(h, dc);
+    }
     if font.is_null() || title.is_null() {
         for handle in [font, title] {
             if !handle.is_null() {
@@ -414,6 +435,9 @@ unsafe fn button(item: &DRAWITEMSTRUCT, p: Palette) {
         SURFACE.with_borrow(|s| (s.view.nav() == id, s.check_running));
     let highlighted = id == SWITCH || id == SAVE || (id == CHECK_START && !check_running);
     let radius = (9 * GetDpiForWindow(item.hwndItem).max(96) / 96) as i32;
+    if !p.contrast {
+        FillRect(dc, &rect, if id == SWITCH { p.panel } else { p.bg });
+    }
     let ink = if p.contrast {
         FillRect(
             dc,

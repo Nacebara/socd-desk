@@ -59,10 +59,11 @@ pub enum Status {
     Hook,
     PairsOff,
     Remote,
+    AwaitingInput,
 }
 impl Status {
     pub fn current() -> Self {
-        const STATES: [Status; 15] = [
+        const STATES: [Status; 16] = [
             Status::Starting,
             Status::Active,
             Status::Off,
@@ -78,6 +79,7 @@ impl Status {
             Status::Hook,
             Status::PairsOff,
             Status::Remote,
+            Status::AwaitingInput,
         ];
         STATES[STATUS.load(Acquire) as usize]
     }
@@ -153,7 +155,7 @@ pub struct Worker {
 impl Worker {
     pub fn start(cfg: &Config, notify: HWND, fixture: bool) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
-        let (ready, result) = mpsc::sync_channel(0);
+        let (ready, result) = mpsc::channel();
         let profile = Profile::new(cfg, Surface::Home, GENERATION.fetch_add(1, AcqRel) + 1);
         let ui = notify as isize;
         STATUS.store(Status::Starting as u32, Release);
@@ -261,6 +263,8 @@ struct Context {
     rx: mpsc::Receiver<Profile>,
     input: State,
     hook: HHOOK,
+    hook_seen: bool,
+    hook_unresponsive: bool,
     target: HWND,
     policy: Status,
     topology: Topology,
@@ -306,8 +310,11 @@ impl Context {
         if self.input.barrier != 0 {
             return Status::Held;
         }
-        if self.hook.is_null() || self.stale {
+        if self.hook.is_null() || self.stale || self.hook_unresponsive {
             return Status::Hook;
+        }
+        if !self.fixture && !self.hook_seen {
+            return Status::AwaitingInput;
         }
         Status::Active
     }
@@ -492,7 +499,12 @@ unsafe fn refresh(force: bool, replace: bool) {
         c.can_send = desktop && same_integrity;
         c.policy = policy;
         let raw_break = c.raw_up & !c.raw_held;
-        let held = (c.observed | c.raw_held | c.input.physical() | c.input.barrier) & !raw_break;
+        let held = if c.fixture && c.hook.is_null() && desktop {
+            // The synthetic fixture has no physical Raw Input observations while disabled.
+            current_down(c.input.bindings, foreground)
+        } else {
+            (c.observed | c.raw_held | c.input.physical() | c.input.barrier) & !raw_break
+        };
         if changed || remap {
             c.observed &= !raw_break;
             c.input.reset(held);
@@ -571,6 +583,7 @@ unsafe fn refresh(force: bool, replace: bool) {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module(), 0);
         with_context(|c| {
             c.hook = hook;
+            c.hook_seen = false;
             c.health = Health::default();
             if hook.is_null() {
                 c.retry_later();
@@ -617,6 +630,11 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let start = if measure { qpc() } else { 0 };
         if !injected {
             c.epoch = c.epoch.wrapping_add(1);
+            if !c.hook_seen {
+                c.hook_seen = true;
+                c.hook_unresponsive = false;
+                c.announce();
+            }
         }
         if key.flags & LLKHF_EXTENDED != 0 {
             return (Action::Pass, measure, start, bench);
@@ -633,6 +651,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             c.raw_up &= !bit;
         }
         let armed = c.policy == Status::Active
+            && !c.input.has_debt()
             && !c.fault
             && !c.stale
             && !c.hook.is_null()
@@ -752,6 +771,10 @@ unsafe fn read_raw(param: LPARAM) {
         refresh(true, false);
         with_context(|c| c.retry_later());
     } else if missing {
+        with_context(|c| {
+            c.hook_unresponsive = true;
+            c.announce();
+        });
         refresh(true, true);
     }
 }
@@ -889,7 +912,7 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
 unsafe fn worker_main(
     profile: Profile,
     rx: mpsc::Receiver<Profile>,
-    ready: mpsc::SyncSender<(isize, u32)>,
+    ready: mpsc::Sender<(isize, u32)>,
     notify: HWND,
     fixture: bool,
 ) -> bool {
@@ -927,7 +950,10 @@ unsafe fn worker_main(
         dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
         hwndTarget: window,
     };
-    let raw_ok = RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
+    // The injected fixture tests the hook and delivery. Raw keyboard
+    // registration suppresses those callbacks on the tested Windows builds.
+    let raw_ok =
+        !fixture && RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0;
     let wts_ok = WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != 0;
     let focus = SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
@@ -957,6 +983,8 @@ unsafe fn worker_main(
             rx,
             input,
             hook: null_mut(),
+            hook_seen: false,
+            hook_unresponsive: false,
             target: null_mut(),
             policy: Status::Starting,
             topology: if raw_ok {
@@ -986,7 +1014,9 @@ unsafe fn worker_main(
         }))
     });
     FIXTURE_THREAD.set(fixture);
-    refresh(true, false);
+    // Install from the message pump. A hook installed before a blocking
+    // startup handshake can time out before the owner can service callbacks.
+    PostMessageW(window, RECONCILE, 0, 0);
     if ready.send((window as isize, GetCurrentThreadId())).is_ok() {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

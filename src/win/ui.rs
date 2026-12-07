@@ -97,6 +97,10 @@ impl Ui {
                 "Подключается обработчик ввода",
                 "Starting the input handler",
             ),
+            Status::AwaitingInput => self.tr(
+                "Нажмите любую клавишу для проверки обработчика",
+                "Press any key to confirm keyboard processing",
+            ),
             Status::Active => self.tr(
                 "Последняя клавиша в паре получает приоритет",
                 "The last key pressed in each pair wins",
