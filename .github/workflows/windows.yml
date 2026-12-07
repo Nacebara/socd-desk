@@ -6,6 +6,7 @@ on:
         description: Try the interactive Win32 event/latency test on the runner
         type: boolean
         default: false
+  pull_request:
   push:
     branches: [main, master]
     tags: ['v*']
@@ -13,7 +14,7 @@ permissions:
   contents: read
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
@@ -22,25 +23,38 @@ jobs:
       - name: Record compiler versions and test
         shell: pwsh
         run: |
-          rustc -Vv
-          cargo -V
+          New-Item -ItemType Directory dist | Out-Null
+          @(
+            "Image=$env:ImageOS $env:ImageVersion"
+            "Windows=$([System.Environment]::OSVersion.Version)"
+            "VCToolsVersion=$env:VCToolsVersion"
+            "WindowsSDKVersion=$env:WindowsSDKVersion"
+            "RC=$((Get-Command rc.exe).Source)"
+            (rustc -Vv)
+            (cargo -V)
+          ) | Tee-Object -FilePath dist/environment.txt
+          cargo fmt --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/check.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --release --locked --offline --target x86_64-pc-windows-msvc
+          cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo build --release --locked --offline --target x86_64-pc-windows-msvc
+          cargo test --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --target x86_64-pc-windows-msvc
           exit $LASTEXITCODE
       - name: Check executable and create SHA-256
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/socd-desk.exe dist/
           $exe = 'dist/socd-desk.exe'
           $imports = & dumpbin /nologo /dependents $exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $imports | Set-Content dist/imports.txt
           if ($imports -match '(?i)(VCRUNTIME|MSVCP\d|ucrtbase|api-ms-win-crt)') { throw 'Unexpected dynamic CRT' }
-          if ((Get-Item $exe).VersionInfo.ProductVersion -ne '0.2.0') { throw 'Missing version resource' }
+          $version = (Select-String '^version = "([^"]+)"$' Cargo.toml).Matches.Groups[1].Value
+          if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw 'Wrong version resource' }
+          "SizeBytes=$((Get-Item $exe).Length)" | Add-Content dist/environment.txt
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  socd-desk.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
@@ -50,14 +64,17 @@ jobs:
         run: |
           $p = Start-Process .\dist\socd-desk.exe -ArgumentList '--selftest dist/selftest.csv' -Wait -PassThru
           if ($p.ExitCode -eq 3) {
-            Write-Output 'SKIPPED: runner has no usable interactive foreground or movement keys are held.'
+            'INCOMPLETE: runner has no usable interactive foreground or movement keys are held.' | Tee-Object -FilePath dist/selftest-status.txt
           } elseif ($p.ExitCode -ne 0) {
+            "FAIL: exit $($p.ExitCode)" | Set-Content dist/selftest-status.txt
             if (Test-Path dist/selftest.csv) { Get-Content dist/selftest.csv }
             throw "Win32 smoke test failed: $($p.ExitCode)"
           } else {
+            'PASS' | Set-Content dist/selftest-status.txt
             Get-Content dist/selftest.csv
           }
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: SOCD-Desk-Windows-x64
           path: dist/
