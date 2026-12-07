@@ -1,0 +1,86 @@
+name: Build SOCD Desk
+on:
+  workflow_dispatch:
+    inputs:
+      desktop_test:
+        description: Try the interactive Win32 event/latency test on the runner
+        type: boolean
+        default: false
+  push:
+    branches: [main, master]
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Record compiler versions and test
+        shell: pwsh
+        run: |
+          rustc -Vv
+          cargo -V
+          python tools/check.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --locked --offline --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked --offline --target x86_64-pc-windows-msvc
+          exit $LASTEXITCODE
+      - name: Check executable and create SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/socd-desk.exe dist/
+          $exe = 'dist/socd-desk.exe'
+          $imports = & dumpbin /nologo /dependents $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $imports | Set-Content dist/imports.txt
+          if ($imports -match '(?i)(VCRUNTIME|MSVCP\d|ucrtbase|api-ms-win-crt)') { throw 'Unexpected dynamic CRT' }
+          if ((Get-Item $exe).VersionInfo.ProductVersion -ne '0.2.0') { throw 'Missing version resource' }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  socd-desk.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+      - name: Optional real-input smoke test
+        if: github.event_name == 'workflow_dispatch' && inputs.desktop_test
+        shell: pwsh
+        run: |
+          $p = Start-Process .\dist\socd-desk.exe -ArgumentList '--selftest dist/selftest.csv' -Wait -PassThru
+          if ($p.ExitCode -eq 3) {
+            Write-Output 'SKIPPED: runner has no usable interactive foreground or movement keys are held.'
+          } elseif ($p.ExitCode -ne 0) {
+            if (Test-Path dist/selftest.csv) { Get-Content dist/selftest.csv }
+            throw "Win32 smoke test failed: $($p.ExitCode)"
+          } else {
+            Get-Content dist/selftest.csv
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOCD-Desk-Windows-x64
+          path: dist/
+          if-no-files-found: error
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SOCD-Desk-Windows-x64
+          path: dist
+      - name: Publish tagged build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/socd-desk.exe dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/socd-desk.exe dist/SHA256SUMS.txt --verify-tag --title "$TAG" --generate-notes
+          fi

@@ -1,0 +1,5 @@
+version = 3
+
+[[package]]
+name = "socd-desk"
+version = "0.2.0"
