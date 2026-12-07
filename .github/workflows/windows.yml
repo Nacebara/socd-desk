@@ -58,11 +58,16 @@ jobs:
           $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  socd-desk.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
           Get-Content dist/SHA256SUMS.txt
-      - name: Optional real-input smoke test
-        if: github.event_name == 'workflow_dispatch' && inputs.desktop_test
+      - name: Interactive input smoke test
+        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.desktop_test)
         shell: pwsh
         run: |
-          $p = Start-Process .\dist\socd-desk.exe -ArgumentList '--selftest dist/selftest.csv' -Wait -PassThru
+          $p = Start-Process .\dist\socd-desk.exe -ArgumentList '--selftest dist/selftest.csv' -PassThru
+          if (-not $p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            'FAIL: selftest timed out' | Set-Content dist/selftest-status.txt
+            throw 'Win32 smoke test timed out'
+          }
           if ($p.ExitCode -eq 3) {
             'INCOMPLETE: runner has no usable interactive foreground or movement keys are held.' | Tee-Object -FilePath dist/selftest-status.txt
           } elseif ($p.ExitCode -ne 0) {
