@@ -1,0 +1,47 @@
+name: Sign and attest tagged Windows build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  sign:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-2022
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\target\x86_64-pc-windows-msvc\release\socd-desk.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - shell: pwsh
+        run: |
+          Copy-Item target/x86_64-pc-windows-msvc/release/socd-desk.exe .
+          if ((Get-AuthenticodeSignature socd-desk.exe).Status -ne 'Valid') { throw 'Signature verification failed' }
+          python tools/package.py --signed
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            socd-desk.exe
+            delivery/*.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOCD-Desk-signed
+          path: delivery/

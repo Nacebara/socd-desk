@@ -2,10 +2,21 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SOCD_BUILD_SHA");
-    let revision = env::var("SOCD_BUILD_SHA").ok().or_else(|| {
-        Command::new("git").args(["rev-parse","--short=12","HEAD"]).output().ok().filter(|o|o.status.success()).map(|o|String::from_utf8_lossy(&o.stdout).trim().to_owned())
-    }).unwrap_or_else(||"local".into());
-    println!("cargo:rustc-env=SOCD_BUILD={}",revision.chars().take(12).collect::<String>());
+    let revision = env::var("SOCD_BUILD_SHA")
+        .ok()
+        .or_else(|| {
+            Command::new("git")
+                .args(["rev-parse", "--short=12", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        })
+        .unwrap_or_else(|| "local".into());
+    println!(
+        "cargo:rustc-env=SOCD_BUILD={}",
+        revision.chars().take(12).collect::<String>()
+    );
     println!("cargo:rerun-if-changed=assets");
     println!("cargo:rerun-if-env-changed=SOCD_RC");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

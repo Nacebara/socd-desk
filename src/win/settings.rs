@@ -1,4 +1,4 @@
-use super::{wide};
+use super::wide;
 use crate::config::{Config, MAX_FILE};
 use std::{
     fs::{self, OpenOptions},
@@ -13,12 +13,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     System::{Com::CoTaskMemFree, Registry::*},
-    UI::{
-        Controls::Dialogs::*,
-        Input::KeyboardAndMouse::*,
-        Shell::*,
-        WindowsAndMessaging::*,
-    },
+    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*},
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -175,4 +170,3 @@ pub unsafe fn choose_app(h: HWND) -> Option<String> {
     let len = buffer.iter().position(|v| *v == 0)?;
     String::from_utf16(&buffer[..len]).ok()
 }
-

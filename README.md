@@ -1,29 +1,10 @@
-# SOCD Desk 0.4.1
+# SOCD Desk
 
-SOCD Desk обрабатывает две пары физических клавиш. По умолчанию для A/D и W/S побеждает последняя нажатая клавиша. При её отпускании восстанавливается противоположная, если вы ещё держите её. Настройка пары привязана к физической клавише, поэтому сохраняется при переключении RU/EN.
+Native Rust application for Windows x64. See [Русский](README-RU.md), [English](README-EN.md) and [release notes](CHANGELOG.md). The keyboard model lives in src/engine.rs and src/runtime.rs. The shared native scene feeds both the foreground window and PNG export.
 
-## Запуск
+## Developer tools
+Run cargo fmt --check, cargo clippy --locked --all-targets, cargo test --release --locked and cargo build --release --locked in a Windows x64 MSVC developer prompt. CI pins the Rust toolchain and records the image, SDK and compiler versions. UI controls are native owner-drawn HWNDs backed by GDI+. Export the deterministic RU/EN design states with socd-desk.exe --render-all renders. They contain fixture values. The workflow separately captures a live window.
 
-1. Закройте другие программы обработки SOCD и откройте `socd-desk.exe` обычным двойным щелчком.
-2. На главной проверьте состояние Snap Tap, режимы пар и область действия. Пустой список приложений включает глобальную обработку в обычных окнах. Кнопка вверху меняет состояние одним нажатием.
-3. Откройте **Проверка**, выберите **A → D** и нажмите **Начать проверку**. Удерживайте A, нажмите и отпустите D, затем отпустите A. В режиме последнего нажатия окно должно получить `A↓ A↑ D↓ D↑ A↓ A↑`. Повторите в зеркальном порядке и для W/S. В режиме нейтрали для A → D ожидается `A↓ A↑ A↓ A↑`.
+Run socd-desk.exe --selftest evidence/selftest.csv on an isolated interactive desktop, with the normal app closed and the movement keys released. Keep the fixture in the foreground. Then run python tools/summarize.py. Each retained scenario has 1,000 trials after 32 warm-up trials. Timing starts immediately before a tagged SendInput call and ends at the last expected window message. The hook duration is sampled separately. WTS notifications are simulated. Physical keystrokes, actual session locking and game-to-photon timing need hardware and a real desktop.
 
-Окно проверки показывает полученные сообщения и отмечает успешную серию, когда совпадают порядок и происхождение событий. Для проверки выбранной пары окно временно входит в область действия Snap Tap. По умолчанию SOCD принимает общий поток клавиатур. Встроенную клавиатуру ноутбука и приёмник можно оставить подключёнными. Если включить «Требовать одну клавиатуру», при нескольких интерфейсах обработка приостановится. Выбор конкретной клавиатуры не поддерживается. Играйте на одной клавиатуре за раз. Если наблюдатель заметит удержание одной позиции на двух устройствах, обработка приостановится до отпускания клавиш обеих пар. Уведомления Raw Input могут запаздывать: до обнаружения совпадения возможно лишнее или раннее событие. Закрытие окна переводит программу в трей. Из меню трея можно открыть окно, настроить программу, переключить обработку или выйти. Горячая клавиша по умолчанию — Ctrl+Alt+F9.
-
-Для CIDOO QK61 V2 пройдите проверку с кабелем и с приёмником 2,4 ГГц отдельно. Переключите RU/EN и проверьте те же физические клавиши. Отсоедините клавиатуру после пробы с удержанием пары, подключите её вновь и проверьте, что обработка возобновляется с отпущенными клавишами.
-
-## Сборка
-
-Windows x64, x64 Developer PowerShell Visual Studio 2022 с MSVC и Windows SDK. Rust фиксирован в `rust-toolchain.toml`. После загрузки двух пакетов из `Cargo.lock` команды можно повторить с `--offline`.
-
-```powershell
-cargo fmt --check
-python tools/check.py
-cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-cargo test --release --locked --target x86_64-pc-windows-msvc
-cargo build --release --locked --target x86_64-pc-windows-msvc
-```
-
-`target/x86_64-pc-windows-msvc/release/socd-desk.exe` использует системные API и статическую CRT. Настройки читаются из `%APPDATA%\SOCD Desk\settings.ini`. При повреждении INI программа сохраняет резервную копию и открывается с выключенной обработкой.
-
-Сценарии приёмки, методика и ограничения перечислены в [VERIFICATION.md](VERIFICATION.md).
+To sign a tagged release, configure a protected GitHub environment named signing with an Azure federated credential and the six secrets named in sign.yml. Run the signing workflow on the reviewed tag. The job checks Authenticode, packages the signed file, and requests GitHub artifact attestation. Verify with gh attestation verify FILE --repo Nacebara/socd-desk. Signed builds require an enrolled publisher and a repository plan supporting attestations. No cloud credentials are used by the desktop application.

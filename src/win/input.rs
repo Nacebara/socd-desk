@@ -33,7 +33,7 @@ const _: () = assert!(std::mem::offset_of!(KBDLLHOOKSTRUCT, dwExtraInfo) == 16);
 const _: () = assert!(size_of::<INPUT>() == 40);
 
 const APPLY: u32 = WM_APP + 10;
-const RECONCILE: u32 = WM_APP + 11;
+pub(super) const RECONCILE: u32 = WM_APP + 11;
 const STOP: u32 = WM_APP + 12;
 pub const STATUS_EVENT: u32 = WM_APP + 13;
 const TIMER_HEALTH: usize = 1;

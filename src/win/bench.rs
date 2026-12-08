@@ -14,7 +14,6 @@ use std::{
     path::Path,
     ptr::null_mut,
     sync::atomic::Ordering,
-    thread,
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
@@ -87,7 +86,7 @@ unsafe fn wait(hwnd: HWND, duration: Duration, condition: impl Fn() -> bool) -> 
         if Instant::now() >= end {
             return false;
         }
-        thread::sleep(Duration::from_millis(1));
+        MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 2, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 }
 
@@ -185,20 +184,13 @@ unsafe fn exercise(
     callback: bool,
 ) -> std::io::Result<Option<bool>> {
     let mut ok = true;
-    let mut touched = [false; 256];
     for (i, step) in steps.iter().enumerate() {
         if !pump(hwnd) {
-            for (scan, down) in touched.iter().enumerate() {
-                if *down {
-                    input::stimulus(Edge::new(scan as u8, true), FIXTURE);
-                }
-            }
             return Ok(None);
         }
         let count = FIXTURE_SAMPLE.load(Ordering::Acquire);
         let seen = FIXTURE_SEEN.load(Ordering::Acquire);
         let started = qpc();
-        touched[step.edge.scan as usize] = !step.edge.up;
         let sent = input::stimulus(step.edge, FIXTURE);
         if sent {
             wait(hwnd, Duration::from_millis(80), || {
@@ -242,11 +234,6 @@ unsafe fn exercise(
         .output(out)?;
         ok &= step_ok;
         if !still_focused {
-            for (scan, down) in touched.iter().enumerate() {
-                if *down {
-                    input::stimulus(Edge::new(scan as u8, true), FIXTURE);
-                }
-            }
             return Ok(None);
         }
     }
@@ -350,20 +337,25 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
         ("vertical", w, s),
         ("vertical_reverse", s, w),
     ] {
-        for n in 0..trials { check!(case,n,&sequence(x,y,Mode::Last),true); }
+        for n in 0..trials {
+            check!(case, n, &sequence(x, y, Mode::Last), true);
+        }
     }
     let mut horizontal = sequence(a, d, Mode::Last).into_iter();
     let mut vertical = sequence(w, s, Mode::Last).into_iter();
     let dual: Vec<_> = (0..4)
         .flat_map(|_| [horizontal.next().unwrap(), vertical.next().unwrap()])
         .collect();
-    for n in 0..trials {check!("both_pairs",n,&dual,true); }
+    for n in 0..trials {
+        check!("both_pairs", n, &dual, true);
+    }
     for n in 0..trials {
         check!("rapid", n, &sequence(a, d, Mode::Last), true);
     }
 
     let partial = sequence(a, d, Mode::Last);
-    check!("held_before_off", 0, &partial[..2], true);
+    for n in 0..trials {
+    check!("held_before_off", n, &partial[..2], true);
     let started = qpc();
     cfg.enabled = false;
     worker.apply(&cfg, super::input::Surface::Home);
@@ -384,7 +376,7 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
     ok &= release_ok;
     Row {
         case: "disable_release",
-        trial: 0,
+        trial: n,
         step: 0,
         input: Edge::new(d, true),
         callback: None,
@@ -396,14 +388,18 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
         actual,
     }
     .output(out)?;
-    check!("off_releases", 0, &[pass(d, true), pass(a, true)], false);
+    check!("off_releases", n, &[pass(d, true), pass(a, true)], false);
     check!(
         "off",
-        0,
+        n,
         &[pass(a, false), pass(d, false), pass(d, true), pass(a, true)],
         false
     );
 
+        cfg.enabled=true;
+        worker.apply(&cfg, super::input::Surface::Home);
+        if !wait(h,Duration::from_secs(1),||Status::current()==Status::Active){return Ok(1)}
+    }
     cfg.enabled = true;
     cfg.bindings.modes[0] = Mode::Neutral;
     worker.apply(&cfg, super::input::Surface::Home);
@@ -412,8 +408,52 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
     }) {
         return Ok(1);
     }
-    for n in 0..trials {check!("neutral",n,&sequence(a,d,Mode::Neutral),true); }
+    for n in 0..trials {
+        check!("neutral", n, &sequence(a, d, Mode::Neutral), true);
+    }
+    ok &= recovery(h,out,trials)?;
     ok &= worker.stop();
     out.flush()?;
     Ok(if ok { 0 } else { 1 })
+}
+
+unsafe fn recovery(h:HWND,out:&mut File,trials:usize)->std::io::Result<bool>{
+    use windows_sys::Win32::System::{RemoteDesktop::{WTS_SESSION_LOCK,WTS_SESSION_UNLOCK},Threading::GetCurrentProcessId};
+    let monitor=FindWindowW(wide("SOCDDesk.Input.4").as_ptr(),std::ptr::null());
+    let mut pid=0;
+    GetWindowThreadProcessId(monitor,&mut pid);
+    if monitor.is_null() || pid!=GetCurrentProcessId(){return Ok(false)}
+    let alt=CreateWindowExW(WS_EX_TOOLWINDOW,wide("SOCDDesk.SelfTest").as_ptr(),wide("Focus test").as_ptr(),WS_POPUP|WS_VISIBLE,100,100,120,80,h,null_mut(),module(),std::ptr::null());
+    if alt.is_null(){return Ok(false)}
+    SetForegroundWindow(h);
+    let mut success=true;
+    for n in 0..trials{
+        let checks = [
+            ("focus_change",0),
+            ("session_messages",1),
+            ("hook_reinstall",2),
+        ];
+        for (case,kind) in checks{
+            if !pump(h){DestroyWindow(alt);return Ok(false)}
+            let resets=input::RESETS.load(Ordering::Acquire);
+            let installs=input::INSTALLS.load(Ordering::Acquire);
+            let start=qpc();
+            let ok=match kind{
+                0=>{SetForegroundWindow(alt);let left=wait(alt,Duration::from_millis(500),||input::RESETS.load(Ordering::Acquire)>resets);
+                    let before=input::RESETS.load(Ordering::Acquire);SetForegroundWindow(h);
+                    left && wait(h,Duration::from_millis(500),||input::RESETS.load(Ordering::Acquire)>before && Status::current()==Status::Active)}
+                1=>{PostMessageW(monitor,WM_WTSSESSION_CHANGE,WTS_SESSION_LOCK as usize,0);
+                    let suspended=wait(h,Duration::from_millis(500),||Status::current()==Status::Desktop);
+                    PostMessageW(monitor,WM_WTSSESSION_CHANGE,WTS_SESSION_UNLOCK as usize,0);
+                    suspended && wait(h,Duration::from_millis(500),||Status::current()==Status::Active && input::INSTALLS.load(Ordering::Acquire)>installs)}
+                _=>{PostMessageW(monitor,super::input::RECONCILE,1,h as isize);
+                    wait(h,Duration::from_millis(500),||Status::current()==Status::Active && input::INSTALLS.load(Ordering::Acquire)>installs)}
+            };
+            Row{case,trial:n,step:0,input:Edge::new(0,true),callback:None,delivered:None,received:0,ok,hook_events:0,hook_last:None,actual:format!("control_ticks={}",qpc()-start)}.output(out)?;
+            if !ok{success=false;break}
+        }
+        if !success{break}
+    }
+    DestroyWindow(alt);
+    Ok(success)
 }
