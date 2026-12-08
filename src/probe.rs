@@ -73,7 +73,17 @@ impl Exercise {
                 ],
                 4,
             ),
-            Mode::Off => return false,
+            Mode::Off => (
+                [
+                    native_down,
+                    Received::new(second, false, false),
+                    Received::new(second, true, false),
+                    native_up,
+                    Received::EMPTY,
+                    Received::EMPTY,
+                ],
+                4,
+            ),
         };
         *self = Self {
             first,
@@ -145,7 +155,11 @@ mod tests {
     #[test]
     fn neutral_ignores_other_pairs_and_never_completes_after_interrupt() {
         let mut t = Exercise::default();
-        assert!(!t.start(17, 31, Mode::Off));
+        assert!(t.start(17, 31, Mode::Off));
+        for (scan, up) in [(17, false), (31, false), (31, true), (17, true)] {
+            t.receive(Received::new(scan, up, false));
+        }
+        assert_eq!(t.result, ResultState::Passed);
         assert!(t.start(17, 31, Mode::Neutral));
         assert_eq!(t.expected().len(), 4);
         t.receive(Received::new(30, false, false));

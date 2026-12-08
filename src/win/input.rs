@@ -1060,15 +1060,24 @@ mod tests {
     #[test]
     fn laptop_receiver_and_shared_keys() {
         let topology = Topology::Ambiguous(3);
-        assert_eq!(keyboard_policy(&topology, false, false), (Status::Active, 3));
-        assert_eq!(keyboard_policy(&topology, true, false), (Status::Multiple, 3));
+        assert_eq!(
+            keyboard_policy(&topology, false, false),
+            (Status::Active, 3)
+        );
+        assert_eq!(
+            keyboard_policy(&topology, true, false),
+            (Status::Multiple, 3)
+        );
         let mut keys = SourceKeys::default();
         for (device, bit) in [(7, 1), (7, 1), (9, 2)] {
             keys.edge(device, bit, false);
         }
         assert!(!keys.overlap);
         assert_eq!(keys.edge(9, 1, false), 3);
-        assert_eq!(keyboard_policy(&topology, false, keys.overlap), (Status::SharedKey, 3));
+        assert_eq!(
+            keyboard_policy(&topology, false, keys.overlap),
+            (Status::SharedKey, 3)
+        );
         assert_eq!(keys.edge(7, 1, true), 3);
         assert_eq!(keys.edge(9, 1, true), 2);
         assert!(keys.overlap);

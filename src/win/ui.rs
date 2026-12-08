@@ -582,6 +582,11 @@ impl Ui {
         self.refresh_check();
     }
 
+    fn can_check(&self, mode: Mode) -> bool {
+        self.status() == Status::Active
+            || (mode == Mode::Off && matches!(self.status(), Status::PairsOff | Status::Off))
+    }
+
     unsafe fn refresh_check(&self) {
         let (first, second, mode) = self.choice();
         let a = key_name(first);
@@ -627,13 +632,13 @@ impl Ui {
                     "Test interrupted. Release the keys and start again.",
                 )
                 .to_owned(),
+            ResultState::Idle if !self.can_check(mode) => self.status_text().1,
             ResultState::Idle if mode == Mode::Off => self
                 .tr(
                     "Для этой пары выключена обработка",
                     "Processing is off for this pair",
                 )
                 .to_owned(),
-            ResultState::Idle if self.status() != Status::Active => self.status_text().1,
             ResultState::Idle => self
                 .tr(
                     "Окно покажет фактически полученные нажатия и отпускания.",
@@ -648,7 +653,7 @@ impl Ui {
         EnableWindow(GetDlgItem(self.h, CHECK_CHOICES), (!running).into());
         EnableWindow(
             GetDlgItem(self.h, CHECK_START),
-            (running || (mode != Mode::Off && self.status() == Status::Active)).into(),
+            (running || self.can_check(mode)).into(),
         );
         let sequence = |events: &[Received]| {
             if events.is_empty() {
@@ -676,7 +681,7 @@ impl Ui {
             self.exercise.interrupt();
         } else {
             let (a, b, mode) = self.choice();
-            if self.status() != Status::Active {
+            if !self.can_check(mode) {
                 return;
             }
             if input::current_down(self.cfg.bindings, self.h) != 0 {
@@ -859,7 +864,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             }
             STATUS_EVENT => {
                 if !ui.stopping {
-                    if ui.exercise.result == ResultState::Running && ui.status() != Status::Active {
+                    if ui.exercise.result == ResultState::Running && !ui.can_check(ui.choice().2) {
                         ui.exercise.interrupt();
                     }
                     ui.redraw();
