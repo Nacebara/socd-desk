@@ -96,6 +96,11 @@ impl Monitor {
         }
     }
 
+    pub fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+            && self.forwarder.as_ref().is_some_and(|t| !t.is_finished())
+    }
+
     fn stop(&mut self) {
         let hwnd = self.window.load(Relaxed) as HWND;
         if !hwnd.is_null() && unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0 {

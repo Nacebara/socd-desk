@@ -8,6 +8,7 @@ pub struct Config {
     pub english: bool,
     pub beep: bool,
     pub diagnostics: bool,
+    pub strict_keyboard: bool,
     pub apps: Vec<String>,
 }
 
@@ -20,6 +21,7 @@ impl Default for Config {
             english: false,
             beep: false,
             diagnostics: false,
+            strict_keyboard: false,
             apps: Vec::new(),
         }
     }
@@ -78,6 +80,7 @@ impl Config {
         let mut section = false;
         let mut values = None;
         let mut apps = None;
+        let mut strict_keyboard = false;
         for line in text.lines().map(str::trim_start) {
             if line.starts_with('[') {
                 section = line.trim_end().eq_ignore_ascii_case("[config]");
@@ -88,6 +91,13 @@ impl Config {
             if let Some((key, value)) = line.split_once('=') {
                 if key.trim().eq_ignore_ascii_case("values") {
                     values = Some(value);
+                }
+                if key.trim().eq_ignore_ascii_case("strict_keyboard") {
+                    strict_keyboard = match value.trim() {
+                        "0" => false,
+                        "1" => true,
+                        _ => return None,
+                    };
                 }
                 if key.trim().eq_ignore_ascii_case("apps") {
                     apps = Some(value);
@@ -123,6 +133,7 @@ impl Config {
             english: english != 0,
             beep: beep != 0,
             diagnostics: diagnostics != 0,
+            strict_keyboard,
             apps: apps?
                 .split('|')
                 .filter(|p| !p.is_empty())
@@ -136,13 +147,14 @@ impl Config {
         let [a, b, c, d] = self.bindings.scans;
         let [x, y] = self.bindings.modes.map(|m| m as u8);
         let text = format!(
-            "\u{feff}[config]\r\nvalues={a} {b} {c} {d} {x} {y} {} {} {} {} {} 1\r\napps={}\r\n",
+            "\u{feff}[config]\r\nvalues={a} {b} {c} {d} {x} {y} {} {} {} {} {} 1\r\napps={}\r\nstrict_keyboard={}\r\n",
             self.hotkey,
             u8::from(self.enabled),
             u8::from(self.english),
             u8::from(self.beep),
             u8::from(self.diagnostics),
-            self.apps.join("|")
+            self.apps.join("|"),
+            u8::from(self.strict_keyboard)
         );
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
@@ -155,7 +167,9 @@ mod tests {
     fn legacy_bom_roundtrip_and_validation() {
         let legacy = "\u{feff}[config]\r\nvalues=30 32 17 31 2 0 1656 0 1 1 1 1\r\napps=C:\\Игры\\game.exe|D:\\test.exe\r\n";
         let bytes: Vec<_> = legacy.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let config = Config::decode(&bytes).unwrap();
+        let mut config = Config::decode(&bytes).unwrap();
+        assert!(!config.strict_keyboard);
+        config.strict_keyboard = true;
         assert_eq!(config.bindings.modes, [Mode::Neutral, Mode::Off]);
         assert_eq!(config.apps[0], "C:\\Игры\\game.exe");
         assert!(!config.enabled);

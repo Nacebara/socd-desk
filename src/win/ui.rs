@@ -56,7 +56,7 @@ struct Ui {
     tray_v4: bool,
     taskbar_message: u32,
     stopping: bool,
-    settings_positions: Option<[Position; 21]>,
+    settings_positions: Option<[Position; 22]>,
     scroll_max: i32,
     scroll_offset: i32,
 }
@@ -87,10 +87,11 @@ impl Ui {
     fn status_text(&self) -> (&str, String) {
         let status = self.status();
         let title = match status {
-            Status::Active => self.tr("Snap Tap активен", "Snap Tap is active"),
-            Status::Off | Status::PairsOff => self.tr("Snap Tap выключен", "Snap Tap is off"),
-            Status::Starting => self.tr("Подключаем клавиатуру", "Connecting keyboard"),
-            _ => self.tr("Обработка на паузе", "Processing paused"),
+            Status::Active => self.tr("Активно", "Active"),
+            Status::Off | Status::PairsOff => self.tr("Выключено", "Off"),
+            Status::Starting => self.tr("Подключение", "Connecting"),
+            Status::AwaitingInput => self.tr("Ожидает ввода", "Waiting for input"),
+            _ => self.tr("Пауза", "Paused"),
         };
         let reason = match status {
             Status::Starting => self.tr(
@@ -101,10 +102,7 @@ impl Ui {
                 "Нажмите любую клавишу для проверки обработчика",
                 "Press any key to confirm keyboard processing",
             ),
-            Status::Active => self.tr(
-                "Последняя клавиша в паре получает приоритет",
-                "The last key pressed in each pair wins",
-            ),
+            Status::Active => self.tr("Клавиши обрабатываются", "Processing keyboard input"),
             Status::Off => self.tr("Клавиши работают как обычно", "Keys work as usual"),
             Status::PairsOff => self.tr(
                 "Выберите режим хотя бы для одной пары",
@@ -127,20 +125,14 @@ impl Ui {
                 "The current desktop or session is unavailable",
             ),
             Status::NoKeyboard => self.tr("Подключите клавиатуру", "Connect a keyboard"),
-            Status::Multiple => {
-                let n = input::KEYBOARDS.load(Relaxed);
-                return (
-                    title,
-                    format!(
-                        "{}{n}{}",
-                        self.tr("Клавиатурных интерфейсов: ", "Keyboard interfaces: "),
-                        self.tr(
-                            ". Оставьте одну клавиатуру.",
-                            ". Connect only one keyboard."
-                        )
-                    ),
-                );
-            }
+            Status::Multiple => self.tr(
+                "Снимите «Требовать одну клавиатуру» в настройках.",
+                "Turn off “Require a single keyboard” in Settings.",
+            ),
+            Status::SharedKey => self.tr(
+                "Отпустите клавиши пар на обеих клавиатурах.",
+                "Release the pair keys on both keyboards.",
+            ),
             Status::Monitoring => self.tr(
                 "Windows не предоставила доступ к контролю клавиатуры",
                 "Keyboard monitoring is unavailable",
@@ -162,14 +154,15 @@ impl Ui {
                 "Keyboard detection is unavailable in this remote session",
             ),
         };
-        let reason = if status == Status::Active && self.cfg.bindings.modes != [Mode::Last; 2] {
-            self.tr(
-                "Правила для каждой пары показаны ниже",
-                "Each pair uses the mode shown below",
-            )
-        } else {
-            reason
-        };
+        let count = input::KEYBOARDS.load(Relaxed);
+        if status == Status::Active && count > 1 {
+            let text = if self.cfg.english {
+                format!("All keyboards · {count} interfaces")
+            } else {
+                format!("Все клавиатуры · интерфейсов {count}")
+            };
+            return (title, text);
+        }
         (title, reason.to_owned())
     }
 
@@ -200,14 +193,15 @@ impl Ui {
                 self.tr("Включить", "Turn on")
             },
         );
-        text(self.h, PAIRS_LABEL, self.tr("Пары клавиш", "Key pairs"));
+        text(self.h, PAIRS_LABEL, self.tr("Клавиши", "Keys"));
+        text(self.h, MODE_LABEL, self.tr("Режим пары", "Pair mode"));
         for (i, id) in [MODE_SUM1, MODE_SUM2].into_iter().enumerate() {
             text(self.h, id, self.mode(self.cfg.bindings.modes[i]));
         }
         let scope = if self.cfg.apps.is_empty() {
             self.tr(
-                "Область действия · все обычные окна",
-                "Scope · all standard windows",
+                "Приложения · все обычные окна",
+                "Applications · all standard windows",
             )
             .to_owned()
         } else {
@@ -363,6 +357,7 @@ impl Ui {
         SendDlgItemMessageW(self.h, APPS, EM_SETLIMITTEXT, 12000, 0);
         text(self.h, APPS, &self.cfg.apps.join("\r\n"));
         check(self.h, STARTUP, startup_configured());
+        check(self.h, STRICT_KEYBOARD, self.cfg.strict_keyboard);
         check(self.h, BEEP, self.cfg.beep);
         check(self.h, DIAG, self.cfg.diagnostics);
         combo(
@@ -382,6 +377,10 @@ impl Ui {
                 ),
             ),
             (ADD_APP, self.tr("Добавить EXE", "Add EXE")),
+            (
+                STRICT_KEYBOARD,
+                self.tr("Требовать одну клавиатуру", "Require a single keyboard"),
+            ),
             (STARTUP, self.tr("Автозапуск", "Start at sign-in")),
             (BEEP, self.tr("Звук", "Sound")),
             (
@@ -433,8 +432,12 @@ impl Ui {
     unsafe fn toggle(&mut self) {
         self.exercise.interrupt();
         self.cfg.enabled = !self.cfg.enabled;
-        if self.cfg.enabled && self.worker.is_none() {
-            self.worker = Worker::start(&self.cfg, self.h, false);
+        if self.cfg.enabled {
+            if let Some(worker) = &mut self.worker {
+                worker.restart_observer_if_needed();
+            } else {
+                self.worker = Worker::start(&self.cfg, self.h, false);
+            }
         }
         self.publish();
         self.notice.clear();
@@ -474,6 +477,7 @@ impl Ui {
             .map(str::to_owned)
             .collect();
         proposed.english = selected(self.h, LANG) == Some(1);
+        proposed.strict_keyboard = checked(self.h, STRICT_KEYBOARD);
         proposed.beep = checked(self.h, BEEP);
         proposed.diagnostics = checked(self.h, DIAG);
         if !proposed.valid() {
@@ -580,6 +584,11 @@ impl Ui {
         self.refresh_check();
     }
 
+    fn can_check(&self, mode: Mode) -> bool {
+        self.status() == Status::Active
+            || (mode == Mode::Off && matches!(self.status(), Status::PairsOff | Status::Off))
+    }
+
     unsafe fn refresh_check(&self) {
         let (first, second, mode) = self.choice();
         let a = key_name(first);
@@ -625,13 +634,13 @@ impl Ui {
                     "Test interrupted. Release the keys and start again.",
                 )
                 .to_owned(),
+            ResultState::Idle if !self.can_check(mode) => self.status_text().1,
             ResultState::Idle if mode == Mode::Off => self
                 .tr(
                     "Для этой пары выключена обработка",
                     "Processing is off for this pair",
                 )
                 .to_owned(),
-            ResultState::Idle if self.status() != Status::Active => self.status_text().1,
             ResultState::Idle => self
                 .tr(
                     "Окно покажет фактически полученные нажатия и отпускания.",
@@ -646,7 +655,7 @@ impl Ui {
         EnableWindow(GetDlgItem(self.h, CHECK_CHOICES), (!running).into());
         EnableWindow(
             GetDlgItem(self.h, CHECK_START),
-            (running || (mode != Mode::Off && self.status() == Status::Active)).into(),
+            (running || self.can_check(mode)).into(),
         );
         let sequence = |events: &[Received]| {
             if events.is_empty() {
@@ -674,7 +683,7 @@ impl Ui {
             self.exercise.interrupt();
         } else {
             let (a, b, mode) = self.choice();
-            if self.status() != Status::Active {
+            if !self.can_check(mode) {
                 return;
             }
             if input::current_down(self.cfg.bindings, self.h) != 0 {
@@ -857,7 +866,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             }
             STATUS_EVENT => {
                 if !ui.stopping {
-                    if ui.exercise.result == ResultState::Running && ui.status() != Status::Active {
+                    if ui.exercise.result == ResultState::Running && !ui.can_check(ui.choice().2) {
                         ui.exercise.interrupt();
                     }
                     ui.redraw();
@@ -1076,7 +1085,7 @@ unsafe fn start(tray_only: bool) -> i32 {
         return 2;
     }
     paint::init(h);
-    for id in [STARTUP, BEEP, DIAG] {
+    for id in [STARTUP, BEEP, DIAG, STRICT_KEYBOARD] {
         SetWindowSubclass(GetDlgItem(h, id), Some(paint::checkbox), 1, 0);
     }
     with_ui(|ui| {
