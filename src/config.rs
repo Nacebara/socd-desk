@@ -16,7 +16,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             bindings: Bindings::default(),
-            hotkey: 0x0678, // Ctrl+Alt+F9 in HOTKEY_CLASS format.
+            hotkey: 0x0679, // Ctrl+Alt+F10 in HOTKEY_CLASS format.
             enabled: true,
             english: false,
             beep: false,

@@ -1,4 +1,4 @@
-use super::{layout::*, wide};
+use super::{wide};
 use crate::config::{Config, MAX_FILE};
 use std::{
     fs::{self, OpenOptions},
@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     System::{Com::CoTaskMemFree, Registry::*},
     UI::{
-        Controls::{Dialogs::*, *},
+        Controls::Dialogs::*,
         Input::KeyboardAndMouse::*,
         Shell::*,
         WindowsAndMessaging::*,
@@ -104,36 +104,6 @@ pub unsafe fn app_data() -> Option<PathBuf> {
     Some(path.join("SOCD Desk"))
 }
 
-pub unsafe fn text(h: HWND, id: i32, value: &str) {
-    SetDlgItemTextW(h, id, wide(value).as_ptr());
-}
-pub unsafe fn field(h: HWND, id: i32) -> String {
-    let child = GetDlgItem(h, id);
-    let len = GetWindowTextLengthW(child).clamp(0, 12000);
-    let mut buf = vec![0u16; len as usize + 1];
-    let read = GetWindowTextW(child, buf.as_mut_ptr(), buf.len() as i32);
-    String::from_utf16_lossy(&buf[..read.max(0) as usize])
-}
-pub unsafe fn check(h: HWND, id: i32, on: bool) {
-    CheckDlgButton(h, id, if on { BST_CHECKED } else { BST_UNCHECKED });
-}
-pub unsafe fn checked(h: HWND, id: i32) -> bool {
-    IsDlgButtonChecked(h, id) == BST_CHECKED
-}
-
-pub unsafe fn combo(h: HWND, id: i32, values: &[&str], selected: usize) {
-    SendDlgItemMessageW(h, id, CB_RESETCONTENT, 0, 0);
-    for value in values {
-        SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, wide(value).as_ptr() as LPARAM);
-    }
-    SendDlgItemMessageW(h, id, CB_SETCURSEL, selected, 0);
-}
-pub unsafe fn selected(h: HWND, id: i32) -> Option<usize> {
-    SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0)
-        .try_into()
-        .ok()
-}
-
 pub unsafe fn key_name(scan: u8) -> String {
     let mut buf = [0u16; 64];
     let len = GetKeyNameTextW(i32::from(scan) << 16, buf.as_mut_ptr(), buf.len() as i32);
@@ -206,6 +176,3 @@ pub unsafe fn choose_app(h: HWND) -> Option<String> {
     String::from_utf16(&buffer[..len]).ok()
 }
 
-pub unsafe fn shortcut(h: HWND) -> u16 {
-    SendDlgItemMessageW(h, HOT, HKM_GETHOTKEY, 0, 0) as u16
-}

@@ -310,7 +310,7 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
         return Ok(3);
     }
     let [a, d, w, s] = cfg.bindings.scans;
-    let trials = if benchmark { 512 } else { 1 };
+    let trials = if benchmark { 2064 } else { 1032 };
     let mut ok = true;
     macro_rules! check {
         ($name:expr,$trial:expr,$steps:expr,$hook:expr) => {
@@ -350,15 +350,15 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
         ("vertical", w, s),
         ("vertical_reverse", s, w),
     ] {
-        check!(case, 0, &sequence(x, y, Mode::Last), true);
+        for n in 0..trials { check!(case,n,&sequence(x,y,Mode::Last),true); }
     }
     let mut horizontal = sequence(a, d, Mode::Last).into_iter();
     let mut vertical = sequence(w, s, Mode::Last).into_iter();
     let dual: Vec<_> = (0..4)
         .flat_map(|_| [horizontal.next().unwrap(), vertical.next().unwrap()])
         .collect();
-    check!("both_pairs", 0, &dual, true);
-    for n in 0..24 {
+    for n in 0..trials {check!("both_pairs",n,&dual,true); }
+    for n in 0..trials {
         check!("rapid", n, &sequence(a, d, Mode::Last), true);
     }
 
@@ -412,7 +412,7 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
     }) {
         return Ok(1);
     }
-    check!("neutral", 0, &sequence(a, d, Mode::Neutral), true);
+    for n in 0..trials {check!("neutral",n,&sequence(a,d,Mode::Neutral),true); }
     ok &= worker.stop();
     out.flush()?;
     Ok(if ok { 0 } else { 1 })

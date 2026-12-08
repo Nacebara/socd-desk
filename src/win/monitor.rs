@@ -57,6 +57,7 @@ impl Monitor {
         let forwarder = thread::Builder::new()
             .name("socd-raw-bridge".into())
             .spawn(move || {
+                let mut preview = super::preview::Preview::default();
                 let mut frame = [0; 24];
                 while pipe.read_exact(&mut frame).is_ok() {
                     let kind = u32::from_le_bytes(frame[0..4].try_into().unwrap());
@@ -71,6 +72,7 @@ impl Monitor {
                         KEY_EVENT => RAW_KEY,
                         _ => break,
                     };
+                    preview.event(value as usize, key, kind == DEVICE_STATUS);
                     if unsafe { PostMessageW(target as HWND, msg, key as usize, value as isize) }
                         == 0
                     {

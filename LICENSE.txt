@@ -1,0 +1,6 @@
+SOCD Desk
+The source baseline supplied for this project contains no redistribution licence for
+the application. All rights in the application remain with their respective owners.
+No additional redistribution grant is made by this notice.
+Windows API bindings windows-sys and windows-link are used under MIT OR Apache-2.0.
+https://github.com/microsoft/windows-rs

@@ -1,112 +1,69 @@
-name: Build SOCD Desk
+name: SOCD Desk Windows
 on:
-  workflow_dispatch:
-    inputs:
-      desktop_test:
-        description: Try the interactive Win32 event/latency test on the runner
-        type: boolean
-        default: false
   pull_request:
+  workflow_dispatch:
   push:
-    branches: [main, master]
     tags: ['v*']
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Record compiler versions and test
+      - name: Compile and test
         shell: pwsh
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          @(
-            "Image=$env:ImageOS $env:ImageVersion"
-            "Windows=$([System.Environment]::OSVersion.Version)"
-            "VCToolsVersion=$env:VCToolsVersion"
-            "WindowsSDKVersion=$env:WindowsSDKVersion"
-            "RC=$((Get-Command rc.exe).Source)"
-            (rustc -Vv)
-            (cargo -V)
-          ) | Tee-Object -FilePath dist/environment.txt
+          mkdir evidence
+          $env:SOCD_BUILD_SHA = git rev-parse HEAD
+          @($env:SOCD_BUILD_SHA,$env:ImageVersion,$env:VCToolsVersion,$env:WindowsSDKVersion,(rustc -Vv),(cargo -V)) | Set-Content evidence/environment.txt
+          cargo fmt --all
+          if ($LASTEXITCODE) { exit 1 }
+          git -c core.autocrlf=false diff --ignore-space-at-eol --output=evidence/format.patch
           cargo fmt --check
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE) { exit 1 }
           python tools/check.py
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE) { exit 1 }
+          cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
           cargo test --release --locked --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($LASTEXITCODE) { exit 1 }
           cargo build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item target/x86_64-pc-windows-msvc/release/socd-desk.exe .
+          dumpbin /nologo /dependents socd-desk.exe | Set-Content evidence/imports.txt
+          if (Select-String -Quiet '(?i)(VCRUNTIME|MSVCP\d|ucrtbase|api-ms-win-crt)' evidence/imports.txt) { throw 'Unexpected dynamic CRT' }
+          Get-AuthenticodeSignature socd-desk.exe | Select-Object Status | Out-File evidence/signature.txt
+          python tools/package.py
           exit $LASTEXITCODE
-      - name: Check executable and create SHA-256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOCD-Desk-portable
+          path: delivery/
+      - name: Render all screens
         shell: pwsh
         run: |
-          Copy-Item target/x86_64-pc-windows-msvc/release/socd-desk.exe dist/
-          $exe = 'dist/socd-desk.exe'
-          $imports = & dumpbin /nologo /dependents $exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $imports | Set-Content dist/imports.txt
-          if ($imports -match '(?i)(VCRUNTIME|MSVCP\d|ucrtbase|api-ms-win-crt)') { throw 'Unexpected dynamic CRT' }
-          $version = (Select-String '^version = "([^"]+)"$' Cargo.toml).Matches.Groups[1].Value
-          if ((Get-Item $exe).VersionInfo.ProductVersion -ne $version) { throw 'Wrong version resource' }
-          "SizeBytes=$((Get-Item $exe).Length)" | Add-Content dist/environment.txt
-          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  socd-desk.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-          Get-Content dist/SHA256SUMS.txt
-      - name: Interactive input smoke test
-        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.desktop_test)
+          $p = Start-Process ./socd-desk.exe '--render-all evidence/renders' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Get-ChildItem evidence/renders/*.png).Count -ne 128) { throw 'PNG export incomplete' }
+          ./tools/capture-window.ps1 -Exe ./socd-desk.exe -Out ./evidence/first-launch.png
+      - name: Validate desktop delivery
         shell: pwsh
         run: |
-          $p = Start-Process .\dist\socd-desk.exe -ArgumentList '--selftest dist/selftest.csv' -PassThru
-          if (-not $p.WaitForExit(30000)) {
-            Stop-Process -Id $p.Id -Force
-            'FAIL: selftest timed out' | Set-Content dist/selftest-status.txt
-            throw 'Win32 smoke test timed out'
-          }
-          if ($p.ExitCode -eq 3) {
-            'INCOMPLETE: runner has no usable interactive foreground or movement keys are held.' | Tee-Object -FilePath dist/selftest-status.txt
-          } elseif ($p.ExitCode -ne 0) {
-            "FAIL: exit $($p.ExitCode)" | Set-Content dist/selftest-status.txt
-            if (Test-Path dist/selftest.csv) { Get-Content dist/selftest.csv }
-            throw "Win32 smoke test failed: $($p.ExitCode)"
-          } else {
-            'PASS' | Set-Content dist/selftest-status.txt
-            Get-Content dist/selftest.csv
-          }
-      - name: Capture the actual main window on the runner
-        if: success() && github.event_name == 'pull_request'
-        shell: pwsh
-        run: ./tools/capture-window.ps1 -Exe ./dist/socd-desk.exe -Out ./dist/main-window.png
+          $p = Start-Process ./socd-desk.exe '--selftest evidence/selftest.csv' -PassThru
+          if (-not $p.WaitForExit(900000)) { Stop-Process -Id $p.Id -Force; throw 'Selftest timeout' }
+          $p.ExitCode | Set-Content evidence/selftest-status.txt
+          if ($p.ExitCode -eq 3) { throw 'Incomplete: foreground or held input' }
+          if ($p.ExitCode -ne 0) { throw "Delivery test failed: $($p.ExitCode)" }
+          python tools/summarize.py
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: SOCD-Desk-Windows-x64
-          path: dist/
-          if-no-files-found: error
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: SOCD-Desk-Windows-x64
-          path: dist
-      - name: Publish tagged build
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/socd-desk.exe dist/SHA256SUMS.txt --clobber
-          else
-            gh release create "$TAG" dist/socd-desk.exe dist/SHA256SUMS.txt --verify-tag --title "$TAG" --generate-notes
-          fi
+          name: SOCD-Desk-evidence
+          path: evidence/

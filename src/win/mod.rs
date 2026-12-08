@@ -1,8 +1,12 @@
 mod bench;
 mod input;
-mod layout;
+mod canvas;
+mod scene;
+mod preview;
+mod desktop;
+mod renders;
 mod monitor;
-mod paint;
+
 mod settings;
 mod ui;
 
@@ -110,6 +114,9 @@ pub fn run() -> i32 {
     let mut args = std::env::args_os().skip(1);
     match args.next() {
         None => ui::run(false),
+        Some(arg) if arg == "--render-all" => args.next().filter(|_|args.next().is_none()).map_or(2, |p| renders::run(std::path::Path::new(&p))),
+        Some(arg) if arg == "--after-elevation" => args.next().and_then(|p|p.to_str()?.parse().ok()).map_or(2,ui::after_parent),
+        Some(arg) if arg == "--remove-startup" && args.next().is_none() => i32::from(!unsafe { settings::set_startup(false,"") }),
         Some(arg) if arg == "--tray" && args.next().is_none() => ui::run(true),
         Some(arg) if arg == "--selftest" || arg == "--bench" => {
             let path = args
