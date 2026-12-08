@@ -23,6 +23,7 @@ pub const PAIRS_LABEL: i32 = 1014;
 pub const MODE_SUM1: i32 = 1015;
 pub const MODE_SUM2: i32 = 1016;
 pub const NOTICE: i32 = 1017;
+pub const MODE_LABEL: i32 = 1018;
 pub const CHECK_TITLE: i32 = 1020;
 pub const CHECK_CHOICES: i32 = 1021;
 pub const CHECK_START: i32 = 1022;
@@ -105,7 +106,7 @@ const SETTINGS_CONTROLS: [i32; 22] = [
 
 pub unsafe fn show(h: HWND, view: View) {
     for (first, last, visible) in [
-        (STATUS, NOTICE, view == View::Home),
+        (STATUS, MODE_LABEL, view == View::Home),
         (CHECK_TITLE, CHECK_RECEIVED, view == View::Check),
         (SETTINGS_TITLE, STRICT_KEYBOARD, view == View::Settings),
     ] {
@@ -197,7 +198,7 @@ pub unsafe fn resize(h: HWND, view: View) -> i32 {
         0,
         328,
         match view {
-            View::Home => 207,
+            View::Home => 215,
             View::Check => 198,
             View::Settings => 339,
         },

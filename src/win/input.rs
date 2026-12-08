@@ -442,6 +442,11 @@ unsafe fn refresh(force: bool, replace: bool) {
         let in_scope = check_window || c.profile.apps.is_empty() || path.is_some_and(|p| {
             c.profile.apps.iter().any(|entry| CompareStringOrdinal(p.as_ptr(), p.len() as i32, entry.as_ptr(), entry.len() as i32, 1) == CSTR_EQUAL)
         });
+        // A release can be missed across a desktop boundary, and remapping
+        // changes the meaning of the four physical bit positions.
+        if desktop != c.desktop || c.input.bindings != c.profile.bindings {
+            c.sources = SourceKeys::default();
+        }
         let (topology_status,count) = keyboard_policy(&c.topology, c.profile.strict_keyboard, c.sources.overlap);
         let previous_count = KEYBOARDS.swap(count, AcqRel);
         let monitoring = c.fixture || (c.raw_ok && c.wts_ok && c.focus_ok && c.desktop_ok);
@@ -873,6 +878,11 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 for profile in c.rx.try_iter() {
                     if !c.profile.enabled && profile.enabled {
                         c.fault = false;
+                    }
+                    if c.profile.strict_keyboard != profile.strict_keyboard {
+                        c.sources = SourceKeys::default();
+                        c.raw_held = 0;
+                        c.raw_up = 0;
                     }
                     c.profile = profile;
                     changed = true;

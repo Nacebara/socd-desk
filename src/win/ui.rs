@@ -89,7 +89,8 @@ impl Ui {
         let title = match status {
             Status::Active => self.tr("Активно", "Active"),
             Status::Off | Status::PairsOff => self.tr("Выключено", "Off"),
-            Status::Starting => self.tr("Подключаем клавиатуру", "Connecting keyboard"),
+            Status::Starting => self.tr("Подключение", "Connecting"),
+            Status::AwaitingInput => self.tr("Ожидает ввода", "Waiting for input"),
             _ => self.tr("Пауза", "Paused"),
         };
         let reason = match status {
@@ -192,7 +193,8 @@ impl Ui {
                 self.tr("Включить", "Turn on")
             },
         );
-        text(self.h, PAIRS_LABEL, self.tr("Пары клавиш", "Key pairs"));
+        text(self.h, PAIRS_LABEL, self.tr("Клавиши", "Keys"));
+        text(self.h, MODE_LABEL, self.tr("Режим пары", "Pair mode"));
         for (i, id) in [MODE_SUM1, MODE_SUM2].into_iter().enumerate() {
             text(self.h, id, self.mode(self.cfg.bindings.modes[i]));
         }

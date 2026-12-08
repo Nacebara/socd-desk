@@ -170,7 +170,7 @@ pub unsafe fn fonts(h: HWND) {
     });
     let groups = [
         NAV_HOME..=NAV_SETTINGS,
-        STATUS..=NOTICE,
+        STATUS..=MODE_LABEL,
         CHECK_TITLE..=CHECK_RECEIVED,
         SETTINGS_TITLE..=STRICT_KEYBOARD,
     ];
@@ -295,15 +295,9 @@ unsafe fn parent(h: HWND, dc: HDC, p: Palette) {
                 stroke,
             );
             if !p.contrast {
-                let dot = dialog_rect(h, 20, 55, 24, 60);
-                let b = CreateSolidBrush(s.status_color);
-                let prev = SelectObject(dc, b);
-                let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                Ellipse(dc, dot.left, dot.top, dot.right, dot.bottom);
-                SelectObject(dc, old_pen);
-                SelectObject(dc, prev);
-                DeleteObject(b);
+                fill(dc, &dialog_rect(h, 20, 50, 22, 68), s.status_color);
             }
+            fill(dc, &dialog_rect(h, 16, 177, 312, 178), stroke);
             for (i, key) in s.keys.iter().enumerate() {
                 let x = if i % 2 == 0 { 16 } else { 57 };
                 let y = if i < 2 { 128 } else { 151 };
@@ -458,12 +452,13 @@ unsafe fn button(item: &DRAWITEMSTRUCT, p: Palette) {
         primary(dc, rect, radius, pressed);
         INK
     } else if nav {
-        if active_nav || pressed {
-            outline(dc, rect, radius, PANEL, STROKE);
-        } else {
-            FillRect(dc, &rect, p.bg);
-        }
+        FillRect(dc, &rect, if pressed { p.panel } else { p.bg });
         if active_nav {
+            let bar = RECT {
+                top: rect.bottom - (radius / 3).max(2),
+                ..rect
+            };
+            fill(dc, &bar, ACCENT);
             LIGHT
         } else {
             SECONDARY
@@ -495,7 +490,7 @@ unsafe fn button(item: &DRAWITEMSTRUCT, p: Palette) {
     if !previous.is_null() {
         SelectObject(dc, previous);
     }
-    if item.itemState & ODS_FOCUS != 0 {
+    if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
         InflateRect(&mut rect, -4, -4);
         DrawFocusRect(dc, &rect);
     }
@@ -549,7 +544,7 @@ unsafe fn combo_item(item: &DRAWITEMSTRUCT, p: Palette) {
             }
         }
     }
-    if item.itemState & ODS_FOCUS != 0 {
+    if item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS {
         DrawFocusRect(dc, &item.rcItem);
     }
 }
@@ -601,7 +596,7 @@ pub unsafe fn dispatch(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<isize>
                 w as HDC,
                 if matches!(
                     id,
-                    REASON | SCOPE | NOTICE | CHECK_INSTRUCTIONS | STATS | APP_LABEL
+                    REASON | SCOPE | NOTICE | PAIRS_LABEL | MODE_LABEL | CHECK_INSTRUCTIONS | STATS | APP_LABEL
                 ) {
                     SECONDARY
                 } else {
