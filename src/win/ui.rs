@@ -391,7 +391,14 @@ impl Ui {
                     .unwrap_or_default()
                     .with_file_name("LICENSE.txt");
                 if !desktop::open(self.h, &p.to_string_lossy()) {
-                    message(self.h, include_str!("../../LICENSE.txt"));
+                    let license = include_str!("../../LICENSE.txt");
+                    message(
+                        self.h,
+                        license
+                            .split("\nThird-party licences:")
+                            .next()
+                            .unwrap_or(license),
+                    );
                 }
             }
             FOLDER => {

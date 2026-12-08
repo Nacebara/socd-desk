@@ -79,14 +79,26 @@ jobs:
         with:
           name: SOCD-Desk-portable
           path: delivery/
+      - name: Attest the validated build
+        id: provenance
+        uses: actions/attest-build-provenance@v3
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        with:
+          subject-path: |
+            socd-desk.exe
+            delivery/*.zip
+      - name: Record attestation outcome
+        if: always()
+        shell: pwsh
+        env:
+          ATTESTATION_OUTCOME: ${{ steps.provenance.outcome }}
+          ATTESTATION_URL: ${{ steps.provenance.outputs.attestation-url }}
+        run: |
+          New-Item evidence -ItemType Directory -Force | Out-Null
+          "outcome=$env:ATTESTATION_OUTCOME", "url=$env:ATTESTATION_URL" | Set-Content evidence/attestation.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: SOCD-Desk-evidence
           path: evidence/
-      - uses: actions/attest-build-provenance@v3
-        if: startsWith(github.ref, 'refs/tags/v')
-        with:
-          subject-path: |
-            socd-desk.exe
-            delivery/*.zip

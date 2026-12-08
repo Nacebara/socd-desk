@@ -3,7 +3,7 @@ Extract the portable ZIP and open socd-desk.exe. Select Everywhere in the first-
 
 Home visualizes a projection of observed keys. Check validates the events delivered to its Windows window. Applications using other input paths may see different results. Keyboard hooks and SendInput may trigger antivirus or anti-cheat software. Some games prohibit this feature. Use it at your own risk and check server rules. A protected or elevated window may need explicit elevation through UAC. The application does not check for updates. Open Releases from About to check manually.
 
-To uninstall, turn off startup, choose Exit and remove the extracted files. Alternatively run socd-desk.exe --remove-startup before deleting it. Settings are in %APPDATA%\SOCD Desk. Deleting a portable EXE alone cannot run registry cleanup.
+To uninstall, turn off startup, choose Exit and remove the extracted files. Alternatively run `socd-desk.exe --remove-startup` before deleting it. If the executable is already gone, run `reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "SOCD Desk" /f` in PowerShell. Delete `%APPDATA%\SOCD Desk` to remove settings.
 
 This package is unsigned. Compare Get-FileHash .\socd-desk.exe -Algorithm SHA256 with SHA256SUMS.txt. Submit possible false positives with the detection name and hash to https://www.microsoft.com/en-us/wdsi/filesubmission.
 

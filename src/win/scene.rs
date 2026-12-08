@@ -328,8 +328,13 @@ impl Display {
             true,
             true,
         );
+        let elevation = self.status == Status::Privilege || self.elevation_available;
         s.txt(
-            (36, 320, 240, 52),
+            if elevation {
+                (36, 315, 240, 39)
+            } else {
+                (36, 320, 240, 52)
+            },
             format!(
                 "{}\n{}",
                 if on {
@@ -344,14 +349,11 @@ impl Display {
             false,
             true,
         );
-        if self.status == Status::Privilege || self.elevation_available {
+        if elevation {
             s.txt(
-                (36, 357, 240, 22),
-                t(
-                    "Целевое окно запущено от администратора",
-                    "Target window runs elevated",
-                ),
-                12.,
+                (36, 355, 240, 24),
+                t("Окно с повышенными правами", "Target window runs elevated"),
+                13.,
                 SECOND,
                 false,
                 true,

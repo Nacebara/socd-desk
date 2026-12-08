@@ -43,6 +43,7 @@ pub fn run(dir: &std::path::Path) -> i32 {
                 ("home", Status::Active, View::Home),
                 ("check", Status::Active, View::Check),
                 ("check-idle", Status::Active, View::Check),
+                ("check-running", Status::Active, View::Check),
                 ("check-mismatch", Status::Active, View::Check),
                 ("check-interrupted", Status::Active, View::Check),
                 ("settings", Status::Settings, View::Settings),
@@ -55,8 +56,18 @@ pub fn run(dir: &std::path::Path) -> i32 {
                 ("privilege", Status::Privilege, View::Home),
                 ("hook", Status::Hook, View::Home),
                 ("remote", Status::Remote, View::Home),
+                ("desktop", Status::Desktop, View::Home),
+                ("no-keyboard", Status::NoKeyboard, View::Home),
+                ("multiple-keyboards", Status::Multiple, View::Home),
+                ("shared-key", Status::SharedKey, View::Home),
+                ("monitoring", Status::Monitoring, View::Home),
+                ("held", Status::Held, View::Home),
+                ("delivery", Status::Delivery, View::Home),
+                ("pairs-off", Status::PairsOff, View::Home),
                 ("shortcut-conflict", Status::Settings, View::Settings),
                 ("write-failure", Status::Settings, View::Settings),
+                ("shortcut-edit", Status::Settings, View::Hotkey),
+                ("rebind", Status::Settings, View::Hotkey),
                 ("welcome-1", Status::Starting, View::Welcome),
                 ("welcome-2", Status::Starting, View::Welcome),
                 ("welcome-3", Status::Starting, View::Welcome),
@@ -70,6 +81,12 @@ pub fn run(dir: &std::path::Path) -> i32 {
                 d.cfg.apps = vec![r"C:\Example\cs2.exe".into()];
                 d.restricted = true;
                 d.startup = true;
+                if name == "pairs-off" {
+                    d.cfg.bindings.modes = [crate::engine::Mode::Off; 2];
+                }
+                if name == "rebind" {
+                    d.capture = Some(0);
+                }
                 if name == "home" {
                     d.down = 3;
                     d.output = 2;
@@ -86,6 +103,10 @@ pub fn run(dir: &std::path::Path) -> i32 {
                         "check-mismatch" => {
                             d.received = ["A↓", "D↓"].map(str::to_owned).to_vec();
                             d.result = ResultState::Mismatch;
+                        }
+                        "check-running" => {
+                            d.received = ["A↓", "A↑", "D↓"].map(str::to_owned).to_vec();
+                            d.result = ResultState::Running;
                         }
                         "check-interrupted" => {
                             d.received = vec!["A↓".into()];

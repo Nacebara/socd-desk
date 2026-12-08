@@ -83,12 +83,12 @@ impl Preview {
         }
         let physical = self.devices.values().fold(0, |bits, k| bits | k);
         let mut logical = 0;
-        for i in 0..2 {
+        for (i, pair) in self.pairs.iter().enumerate() {
             let mode = Mode::from_value(((cfg >> (32 + 2 * i)) & 3) as u16).unwrap_or(Mode::Off);
             logical |= if mode == Mode::Off {
                 physical & (3 << (2 * i))
             } else {
-                self.pairs[i].output(mode) << (2 * i)
+                pair.output(mode) << (2 * i)
             };
         }
         let value = u32::from(physical) | (u32::from(logical) << 8);
@@ -96,10 +96,9 @@ impl Preview {
             && EPOCH.load(Acquire) == epoch
             && VALUE.swap(value, AcqRel) != value
             && !POSTED.swap(true, AcqRel)
+            && unsafe { PostMessageW(h as HWND, CHANGED, 0, 0) } == 0
         {
-            if unsafe { PostMessageW(h as HWND, CHANGED, 0, 0) } == 0 {
-                POSTED.store(false, Release);
-            }
+            POSTED.store(false, Release);
         }
     }
 }

@@ -5,8 +5,10 @@ import sys
 from pathlib import Path
 
 SCREENS = """
-home check check-idle check-mismatch check-interrupted settings
+home check check-idle check-running check-mismatch check-interrupted settings
 off connecting awaiting outside privilege hook remote
+desktop no-keyboard multiple-keyboards shared-key monitoring held delivery pairs-off
+shortcut-edit rebind
 shortcut-conflict write-failure welcome-1 welcome-2 welcome-3 about
 settings-focus settings-high-contrast
 """.split()
