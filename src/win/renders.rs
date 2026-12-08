@@ -42,7 +42,12 @@ pub fn run(dir: &std::path::Path) -> i32 {
             for (name, status, view) in [
                 ("home", Status::Active, View::Home),
                 ("check", Status::Active, View::Check),
+                ("check-idle", Status::Active, View::Check),
+                ("check-mismatch", Status::Active, View::Check),
+                ("check-interrupted", Status::Active, View::Check),
                 ("settings", Status::Settings, View::Settings),
+                ("settings-focus", Status::Settings, View::Settings),
+                ("settings-high-contrast", Status::Settings, View::Settings),
                 ("off", Status::Off, View::Home),
                 ("connecting", Status::Starting, View::Home),
                 ("awaiting", Status::AwaitingInput, View::Home),
@@ -73,8 +78,24 @@ pub fn run(dir: &std::path::Path) -> i32 {
                     d.expected = ["A↓", "A↑", "D↓", "D↑", "A↓", "A↑"]
                         .map(str::to_owned)
                         .to_vec();
-                    d.received = d.expected.clone();
-                    d.result = ResultState::Passed;
+                    match name {
+                        "check" => {
+                            d.received = d.expected.clone();
+                            d.result = ResultState::Passed;
+                        }
+                        "check-mismatch" => {
+                            d.received = ["A↓", "D↓"].map(str::to_owned).to_vec();
+                            d.result = ResultState::Mismatch;
+                        }
+                        "check-interrupted" => {
+                            d.received = vec!["A↓".into()];
+                            d.result = ResultState::Interrupted;
+                        }
+                        _ => {}
+                    }
+                }
+                if matches!(name, "settings-focus" | "settings-high-contrast") {
+                    d.focus = super::scene::APPLY;
                 }
                 if name == "shortcut-conflict" {
                     d.notice = d
@@ -98,8 +119,12 @@ pub fn run(dir: &std::path::Path) -> i32 {
                     _ => 0,
                 };
                 let path = dir.join(format!("{lang}-{pct}-{name}.png"));
-                if !canvas::bitmap(&d.scene().marks, pct as f32 / 100., false)
-                    .is_some_and(|img| img.png(&path))
+                if !canvas::bitmap(
+                    &d.scene().marks,
+                    pct as f32 / 100.,
+                    name == "settings-high-contrast",
+                )
+                .is_some_and(|img| img.png(&path))
                 {
                     return 2;
                 }

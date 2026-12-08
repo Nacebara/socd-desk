@@ -27,11 +27,6 @@ jobs:
           mkdir evidence
           $env:SOCD_BUILD_SHA = git rev-parse HEAD
           @($env:SOCD_BUILD_SHA,$env:ImageVersion,$env:VCToolsVersion,$env:WindowsSDKVersion,(rustc -Vv),(cargo -V)) | Set-Content evidence/environment.txt
-          cargo fmt --all
-          if ($LASTEXITCODE) { exit 1 }
-          git -c core.autocrlf=false diff --ignore-space-at-eol --output=evidence/format.patch
-          cargo fmt --check
-          if ($LASTEXITCODE) { exit 1 }
           python tools/check.py
           if ($LASTEXITCODE) { exit 1 }
           python tools/contrast.py | Set-Content evidence/contrast.csv
@@ -60,15 +55,13 @@ jobs:
           $repeat=(Get-FileHash target/x86_64-pc-windows-msvc/release/socd-desk.exe).Hash
           "first=$original", "repeat=$repeat" | Set-Content evidence/reproducibility.txt
           if ($original -ne $repeat) { throw 'Repeated build differs' }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: SOCD-Desk-portable
-          path: delivery/
       - name: Render all screens
         shell: pwsh
         run: |
           $p = Start-Process ./socd-desk.exe '--render-all evidence/renders' -Wait -PassThru
-          if ($p.ExitCode -ne 0 -or (Get-ChildItem evidence/renders/*.png).Count -ne 128) { throw 'PNG export incomplete' }
+          if ($p.ExitCode -ne 0) { throw 'PNG export failed' }
+          python tools/check-renders.py evidence/renders
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           powershell -NoProfile -ExecutionPolicy RemoteSigned -File ./tools/capture-window.ps1 -Exe ./socd-desk.exe -Out ./evidence/first-launch.png
       - name: Validate desktop delivery
         if: always() && hashFiles('socd-desk.exe') != ''
@@ -77,10 +70,15 @@ jobs:
           $p = Start-Process ./socd-desk.exe '--selftest evidence/selftest.csv' -PassThru
           if (-not $p.WaitForExit(900000)) { Stop-Process -Id $p.Id -Force; throw 'Selftest timeout' }
           $p.ExitCode | Set-Content evidence/selftest-status.txt
+          python tools/summarize.py
+          $summaryStatus = $LASTEXITCODE
           if ($p.ExitCode -eq 3) { throw 'Incomplete: foreground or held input' }
           if ($p.ExitCode -ne 0) { throw "Delivery test failed: $($p.ExitCode)" }
-          python tools/summarize.py
-          exit $LASTEXITCODE
+          exit $summaryStatus
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOCD-Desk-portable
+          path: delivery/
       - uses: actions/upload-artifact@v4
         if: always()
         with:

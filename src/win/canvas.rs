@@ -31,6 +31,21 @@ struct Point {
     x: f32,
     y: f32,
 }
+fn gradient_points(r: &Rect) -> (Point, Point) {
+    let mid_x = r.x + r.w / 2.;
+    let mid_y = r.y + r.h / 2.;
+    let half_span = (r.w + r.h) / 4.;
+    (
+        Point {
+            x: mid_x - half_span,
+            y: mid_y - half_span,
+        },
+        Point {
+            x: mid_x + half_span,
+            y: mid_y + half_span,
+        },
+    )
+}
 #[link(name = "gdiplus")]
 extern "system" {
     fn GdiplusStartup(token: *mut usize, input: *const Startup, output: Obj) -> i32;
@@ -119,7 +134,7 @@ impl Session {
             no_thread: 0,
             no_codecs: 0,
         };
-        (unsafe { GdiplusStartup(&mut t, &v, null_mut()) } == 0).then(||Self(t))
+        (unsafe { GdiplusStartup(&mut t, &v, null_mut()) } == 0).then(|| Self(t))
     }
 }
 impl Drop for Session {
@@ -217,20 +232,11 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
                         GdipAddPathArc(p, x, y, d, d, a, 90.);
                     }
                     GdipClosePathFigure(p);
-                    if *fill != 0 && (!high || fill>>24==0xff) {
+                    if *fill != 0 && (!high || fill >> 24 == 0xff) {
                         let mut b = null_mut();
                         if *fill == ORANGE && !high {
-                            GdipCreateLineBrush(
-                                &Point { x: r.x, y: r.y },
-                                &Point {
-                                    x: r.x + r.w,
-                                    y: r.y + r.h,
-                                },
-                                ORANGE,
-                                END,
-                                0,
-                                &mut b,
-                            );
+                            let (start, end) = gradient_points(r);
+                            GdipCreateLineBrush(&start, &end, ORANGE, END, 0, &mut b);
                         } else {
                             GdipCreateSolidFill(color(*fill), &mut b);
                         }
@@ -264,9 +270,15 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
                     GdipSetStringFormatLineAlign(sf, 1);
                     GdipSetStringFormatTrimming(sf, 3);
                     let mut b = null_mut();
-                    if *c==END && !high {
-                        GdipCreateLineBrush(&Point{x:r.x,y:r.y},&Point{x:r.x+r.w,y:r.y+r.h},ORANGE,END,0,&mut b);
-                    } else { GdipCreateSolidFill(color(if high && *c==END{TEXT}else{*c}), &mut b); }
+                    if *c == END && !high {
+                        let (start, end) = gradient_points(r);
+                        GdipCreateLineBrush(&start, &end, ORANGE, END, 0, &mut b);
+                    } else {
+                        GdipCreateSolidFill(
+                            color(if high && *c == END { TEXT } else { *c }),
+                            &mut b,
+                        );
+                    }
                     let w = s.encode_utf16().collect::<Vec<_>>();
                     GdipDrawString(g, w.as_ptr(), w.len() as i32, f, r, sf, b);
                     GdipDeleteBrush(b);

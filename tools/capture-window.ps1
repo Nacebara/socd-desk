@@ -70,7 +70,7 @@ try {
     $auto=[Windows.Automation.AutomationElement]::FromHandle($h)
     $tree=$auto.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
     $names=@($tree | ForEach-Object { $_.Current.Name })
-    $names | Set-Content (Join-Path $dir accessible-names.txt)
+    $names | Set-Content (Join-Path $dir accessible-names.txt) -Encoding UTF8
     if ($names -notcontains 'Применить') {throw 'Apply inaccessible by name'}
     $samples+=MemorySample 'settings'
     for ($i=0;$i -lt 12;$i++) { Press 10; Press 12 }

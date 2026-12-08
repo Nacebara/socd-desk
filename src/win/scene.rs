@@ -113,7 +113,7 @@ impl Scene {
         self.hit(id, a, s)
     }
     fn toggle(&mut self, id: i32, x: i32, y: i32, on: bool, label: &str) {
-        self.box_((x, y, 44, 26), 13., if on { ORANGE } else { LINE }, 0);
+        self.box_((x, y, 44, 26), 13., if on { ORANGE } else { RAISED }, LINE);
         self.box_(
             (x + if on { 22 } else { 4 }, y + 4, 18, 18),
             9.,
@@ -156,15 +156,16 @@ impl Display {
         let t = |a, b| self.tr(a, b);
         match self.status {
             Status::Active => t("✓  Ввод подтверждён", "✓  Input confirmed"),
-            Status::AwaitingInput => t(
-                "Подтверждение при первом нажатии",
-                "Confirmation on first input",
-            ),
+            Status::AwaitingInput => t("Ждём первое нажатие", "Waiting for first input"),
             Status::Starting => t("Подключаем обработчик", "Starting input handler"),
             Status::Off => t("Обычный ввод", "Standard input"),
             Status::PairsOff => t("Обе пары выключены", "Both pairs are off"),
             Status::Outside => {
-                return format!("{} {}", t("Ждёт окно:", "Waiting for:"), self.app())
+                return if self.cfg.apps.is_empty() {
+                    t("Ждёт активное окно", "Waiting for an active window").into()
+                } else {
+                    format!("{} {}", t("Ждёт окно:", "Waiting for:"), self.app())
+                }
             }
             Status::Settings => t("В настройках ввод обычный", "Standard input in Settings"),
             Status::Privilege => t("Окно с повышенными правами", "Target has higher privileges"),
@@ -254,6 +255,14 @@ impl Display {
             a.y += 2.;
             a.w -= 4.;
             a.h -= 4.;
+            // The dark inner stroke keeps keyboard focus visible on an orange fill.
+            let inner = Rect {
+                x: a.x + 2.,
+                y: a.y + 2.,
+                w: a.w - 4.,
+                h: a.h - 4.,
+            };
+            s.marks.push(Mark::Box(inner, 6., 0, BG, false));
             s.marks.push(Mark::Box(a, 8., 0, ORANGE, false));
         }
         s
@@ -269,20 +278,13 @@ impl Display {
             _ => t("Пауза", "Paused"),
         };
         s.box_((40, 132, 126, 29), 15., RAISED, LINE);
-        s.txt(
-            (48, 132, 109, 29),
-            format!(
-                "{}  {state}",
-                if self.status == Status::Active {
-                    "●"
-                } else {
-                    "○"
-                }
-            ),
-            14.,
-            TEXT,
-            false,
-            false,
+        s.txt((65, 132, 95, 29), state, 14., TEXT, false, false);
+        let confirmed = self.status == Status::Active;
+        s.box_(
+            (51, 142, 9, 9),
+            4.5,
+            if confirmed { ORANGE } else { 0 },
+            if confirmed { 0 } else { SECOND },
         );
         let on = self.cfg.enabled;
         if on {
@@ -343,11 +345,24 @@ impl Display {
             true,
         );
         if self.status == Status::Privilege || self.elevation_available {
-            s.txt((36,357,240,22),t("Целевое окно запущено от администратора","Target window runs elevated"),12.,SECOND,false,true);
+            s.txt(
+                (36, 357, 240, 22),
+                t(
+                    "Целевое окно запущено от администратора",
+                    "Target window runs elevated",
+                ),
+                12.,
+                SECOND,
+                false,
+                true,
+            );
             s.btn(
                 ELEVATE,
                 (34, 381, 244, 30),
-                t("От администратора…", "Restart elevated…"),
+                t(
+                    "Перезапустить от администратора",
+                    "Restart as administrator",
+                ),
                 false,
             )
         } else {
@@ -609,9 +624,23 @@ impl Display {
             ResultState::Interrupted => t("Проверка прервана", "Test interrupted"),
             _ => t("Готово к проверке", "Ready to test"),
         };
-        s.txt((344, 326, 237, 31), banner, 16., TEXT, true, false);
+        let banner_x = if done {
+            s.box_((345, 349, 36, 36), 18., ORANGE, 0);
+            s.txt((345, 349, 36, 36), "✓", 16., INK, true, true);
+            394
+        } else {
+            344
+        };
         s.txt(
-            (344, 356, 244, 52),
+            (banner_x, 326, 584 - banner_x, 31),
+            banner,
+            16.,
+            TEXT,
+            true,
+            false,
+        );
+        s.txt(
+            (banner_x, 356, 586 - banner_x, 57),
             if done {
                 t(
                     "Windows доставила ожидаемую последовательность.",
@@ -897,8 +926,18 @@ impl Display {
                     false,
                     false,
                 );
-                s.btn(FOLDER,(78,409,220,36),t("Папка настроек","Settings folder"),false);
-                s.btn(LICENSE,(307,409,151,36),t("Лицензия","License"),false);
+                s.btn(
+                    FOLDER,
+                    (78, 409, 220, 36),
+                    t("Папка настроек", "Settings folder"),
+                    false,
+                );
+                s.btn(
+                    LICENSE,
+                    (307, 409, 151, 36),
+                    t("Лицензия", "License"),
+                    false,
+                );
                 s.btn(RELEASES, (78, 361, 140, 38), t("Релизы", "Releases"), false);
                 s.btn(
                     COPY,

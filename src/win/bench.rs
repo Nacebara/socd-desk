@@ -10,7 +10,7 @@ use crate::{config::Config, engine::Mode, runtime::Edge};
 use std::{
     cell::RefCell,
     fs::File,
-    io::{BufWriter,Write},
+    io::{BufWriter, Write},
     path::Path,
     ptr::null_mut,
     sync::atomic::Ordering,
@@ -97,6 +97,7 @@ struct Row {
     input: Edge,
     callback: Option<i64>,
     delivered: Option<i64>,
+    control: Option<i64>,
     received: usize,
     ok: bool,
     hook_events: u64,
@@ -113,7 +114,7 @@ impl Row {
         };
         writeln!(
             out,
-            "{},{},{},{:02X},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{:02X},{},{},{},{},{},{},{},{},{},{}",
             self.case,
             self.trial,
             self.step,
@@ -128,7 +129,8 @@ impl Row {
                 .map_or(String::new(), |(flags, _)| format!("{flags:02X}")),
             self.hook_last
                 .map_or(String::new(), |(_, marker)| format!("{marker:X}")),
-            self.actual
+            self.actual,
+            micros(self.control),
         )
     }
 }
@@ -225,6 +227,7 @@ unsafe fn exercise(
             input: step.edge,
             callback: (sampled == 1).then(|| FIXTURE_DURATION.load(Ordering::Relaxed)),
             delivered: duration,
+            control: None,
             received,
             ok: step_ok,
             hook_events,
@@ -249,10 +252,10 @@ unsafe fn run_inner(path: &Path, benchmark: bool) -> std::io::Result<i32> {
     let Some((_lock, false)) = super::ui::instance() else {
         return Ok(3);
     };
-    let mut out = BufWriter::with_capacity(128*1024,File::create(path)?);
+    let mut out = BufWriter::with_capacity(128 * 1024, File::create(path)?);
     writeln!(
         out,
-        "case,trial,step,scan,edge,callback_us,delivery_us,received,ok,hook_events,hook_flags,hook_marker,actual"
+        "case,trial,step,scan,edge,callback_us,delivery_us,received,ok,hook_events,hook_flags,hook_marker,actual,control_us"
     )?;
     let name = wide("SOCDDesk.SelfTest");
     let class = WNDCLASSW {
@@ -313,6 +316,10 @@ unsafe fn cases(h: HWND, out: &mut BufWriter<File>, benchmark: bool) -> std::io:
     for n in 0..trials {
         check!("no_hook", n, &baseline, false);
     }
+    let baseline_conflict = [pass(a, false), pass(d, false), pass(d, true), pass(a, true)];
+    for n in 0..trials {
+        check!("no_hook_conflict", n, &baseline_conflict, false);
+    }
     let Some(mut worker) = Worker::start(&cfg, h, true) else {
         return Ok(1);
     };
@@ -355,54 +362,66 @@ unsafe fn cases(h: HWND, out: &mut BufWriter<File>, benchmark: bool) -> std::io:
 
     let partial = sequence(a, d, Mode::Last);
     for n in 0..trials {
-    check!("held_before_off", n, &partial[..2], true);
-    let started = qpc();
-    cfg.enabled = false;
-    worker.apply(&cfg, super::input::Surface::Home);
-    let off = wait(h, Duration::from_millis(500), || {
-        Status::current() == Status::Off && RECEIVED.with_borrow(|r| !r.is_empty())
-    });
-    let (release_ok, count, actual, delivered) = RECEIVED.with_borrow_mut(|r| {
-        let count = r.len();
-        let correct = off
-            && r.iter()
-                .map(|e| (e.edge, e.origin))
-                .eq([(Edge::new(d, true), Origin::Socd)]);
-        let actual = trace(r);
-        let delivered = r.last().map(|event| event.time - started);
-        r.clear();
-        (correct, count, actual, delivered)
-    });
-    ok &= release_ok;
-    Row {
-        case: "disable_release",
-        trial: n,
-        step: 0,
-        input: Edge::new(d, true),
-        callback: None,
-        delivered,
-        received: count,
-        ok: release_ok,
-        hook_events: 0,
-        hook_last: None,
-        actual,
-    }
-    .output(out)?;
-    check!("off_releases", n, &[pass(d, true), pass(a, true)], false);
-    check!(
-        "off",
-        n,
-        &[pass(a, false), pass(d, false), pass(d, true), pass(a, true)],
-        false
-    );
-
-        cfg.enabled=true;
+        check!("held_before_off", n, &partial[..2], true);
+        let started = qpc();
+        cfg.enabled = false;
         worker.apply(&cfg, super::input::Surface::Home);
-        if !wait(h,Duration::from_secs(1),||Status::current()==Status::Active){return Ok(1)}
+        let off = wait(h, Duration::from_millis(500), || {
+            Status::current() == Status::Off && RECEIVED.with_borrow(|r| !r.is_empty())
+        });
+        let (release_ok, count, actual, delivered) = RECEIVED.with_borrow_mut(|r| {
+            let count = r.len();
+            let correct = off
+                && r.iter()
+                    .map(|e| (e.edge, e.origin))
+                    .eq([(Edge::new(d, true), Origin::Socd)]);
+            let actual = trace(r);
+            let delivered = r.last().map(|event| event.time - started);
+            r.clear();
+            (correct, count, actual, delivered)
+        });
+        ok &= release_ok;
+        Row {
+            case: "disable_release",
+            trial: n,
+            step: 0,
+            input: Edge::new(d, true),
+            callback: None,
+            delivered,
+            control: None,
+            received: count,
+            ok: release_ok,
+            hook_events: 0,
+            hook_last: None,
+            actual,
+        }
+        .output(out)?;
+        check!("off_releases", n, &[pass(d, true), pass(a, true)], false);
+        check!(
+            "off",
+            n,
+            &[pass(a, false), pass(d, false), pass(d, true), pass(a, true)],
+            false
+        );
+
+        cfg.enabled = true;
+        worker.apply(&cfg, super::input::Surface::Home);
+        if !wait(h, Duration::from_secs(1), || {
+            Status::current() == Status::Active
+        }) {
+            return Ok(1);
+        }
     }
-    cfg.enabled = true;
+    // Applying a profile is asynchronous. Status can stay Active across a mode
+    // change, so waiting for Active on the old worker is not an acknowledgement.
+    // Start the neutral scenario with its own initial profile.
+    if !worker.stop() {
+        return Ok(1);
+    }
     cfg.bindings.modes[0] = Mode::Neutral;
-    worker.apply(&cfg, super::input::Surface::Home);
+    let Some(mut worker) = Worker::start(&cfg, h, true) else {
+        return Ok(1);
+    };
     if !wait(h, Duration::from_millis(1000), || {
         Status::current() == Status::Active
     }) {
@@ -411,53 +430,138 @@ unsafe fn cases(h: HWND, out: &mut BufWriter<File>, benchmark: bool) -> std::io:
     for n in 0..trials {
         check!("neutral", n, &sequence(a, d, Mode::Neutral), true);
     }
-    ok &= recovery(h,out,trials)?;
+    ok &= recovery(h, out, trials)?;
     ok &= worker.stop();
     out.flush()?;
     Ok(if ok { 0 } else { 1 })
 }
 
-unsafe fn recovery(h:HWND,out:&mut BufWriter<File>,trials:usize)->std::io::Result<bool>{
+unsafe fn recovery(h: HWND, out: &mut BufWriter<File>, trials: usize) -> std::io::Result<bool> {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    let monitor=FindWindowW(wide("SOCDDesk.Input.4").as_ptr(),std::ptr::null());
-    let mut pid=0;
-    GetWindowThreadProcessId(monitor,&mut pid);
-    if monitor.is_null() || pid!=GetCurrentProcessId(){return Ok(false)}
-    let alt=CreateWindowExW(WS_EX_TOOLWINDOW,wide("SOCDDesk.SelfTest").as_ptr(),wide("Focus test").as_ptr(),WS_POPUP|WS_VISIBLE,100,100,120,80,h,null_mut(),module(),std::ptr::null());
-    if alt.is_null(){return Ok(false)}
+    let monitor = FindWindowW(wide("SOCDDesk.Input.4").as_ptr(), std::ptr::null());
+    let mut pid = 0;
+    GetWindowThreadProcessId(monitor, &mut pid);
+    if monitor.is_null() || pid != GetCurrentProcessId() {
+        return Ok(false);
+    }
+    let alt = CreateWindowExW(
+        WS_EX_TOOLWINDOW,
+        wide("SOCDDesk.SelfTest").as_ptr(),
+        wide("Focus test").as_ptr(),
+        WS_POPUP | WS_VISIBLE,
+        100,
+        100,
+        120,
+        80,
+        h,
+        null_mut(),
+        module(),
+        std::ptr::null(),
+    );
+    if alt.is_null() {
+        return Ok(false);
+    }
     SetForegroundWindow(h);
-    let mut success=true;
-    for n in 0..trials{
+    let mut success = true;
+    for n in 0..trials {
         let checks = [
-            ("focus_change",0),
-            ("session_messages",1),
-            ("hook_reinstall",2),
+            ("focus_change", 0),
+            ("session_messages", 1),
+            ("hook_reinstall", 2),
         ];
-        for (case,kind) in checks{
-            if !pump(h){DestroyWindow(alt);return Ok(false)}
-            let a=Config::default().bindings.scans[0];
-            if kind==2 && exercise(h,out,"missing_release_press",n,&[pass(a,false)],true)?!=Some(true){DestroyWindow(alt);return Ok(false)}
-            let resets=input::RESETS.load(Ordering::Acquire);
-            let installs=input::INSTALLS.load(Ordering::Acquire);
-            let start=qpc();
-            let ok=match kind{
-                0=>{SetForegroundWindow(alt);let left=wait(alt,Duration::from_millis(500),||input::RESETS.load(Ordering::Acquire)>resets);
-                    let before=input::RESETS.load(Ordering::Acquire);SetForegroundWindow(h);
-                    left && wait(h,Duration::from_millis(500),||input::RESETS.load(Ordering::Acquire)>before && Status::current()==Status::Active)}
-                1=>{PostMessageW(monitor,WM_WTSSESSION_CHANGE,WTS_SESSION_LOCK as usize,0);
-                    let suspended=wait(h,Duration::from_millis(500),||Status::current()==Status::Desktop);
-                    PostMessageW(monitor,WM_WTSSESSION_CHANGE,WTS_SESSION_UNLOCK as usize,0);
-                    suspended && wait(h,Duration::from_millis(500),||Status::current()==Status::Active && input::INSTALLS.load(Ordering::Acquire)>installs)}
-                _=>{PostMessageW(monitor,super::input::RECONCILE,1,h as isize);
-                    let sent=wait(h,Duration::from_millis(500),||input::INSTALLS.load(Ordering::Acquire)>installs && RECEIVED.with_borrow(|r|!r.is_empty()));
-                    let release=RECEIVED.with_borrow_mut(|r|{let ok=r.iter().map(|e|(e.edge,e.origin)).eq([(Edge::new(a,true),Origin::Socd)]);r.clear();ok});
-                    let rearmed=exercise(h,out,"missing_release_rearm",n,&[pass(a,true)],true)?==Some(true);
-                    sent && release && rearmed && wait(h,Duration::from_millis(500),||Status::current()==Status::Active)}
+        for (case, kind) in checks {
+            if !pump(h) {
+                DestroyWindow(alt);
+                return Ok(false);
+            }
+            let a = Config::default().bindings.scans[0];
+            if kind == 2
+                && exercise(h, out, "missing_release_press", n, &[pass(a, false)], true)?
+                    != Some(true)
+            {
+                DestroyWindow(alt);
+                return Ok(false);
+            }
+            let resets = input::RESETS.load(Ordering::Acquire);
+            let installs = input::INSTALLS.load(Ordering::Acquire);
+            let start = qpc();
+            let ok = match kind {
+                0 => {
+                    SetForegroundWindow(alt);
+                    let left = wait(alt, Duration::from_millis(500), || {
+                        input::RESETS.load(Ordering::Acquire) > resets
+                    });
+                    let before = input::RESETS.load(Ordering::Acquire);
+                    SetForegroundWindow(h);
+                    left && wait(h, Duration::from_millis(500), || {
+                        input::RESETS.load(Ordering::Acquire) > before
+                            && Status::current() == Status::Active
+                    })
+                }
+                1 => {
+                    PostMessageW(monitor, WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK as usize, 0);
+                    let suspended = wait(h, Duration::from_millis(500), || {
+                        Status::current() == Status::Desktop
+                    });
+                    PostMessageW(
+                        monitor,
+                        WM_WTSSESSION_CHANGE,
+                        WTS_SESSION_UNLOCK as usize,
+                        0,
+                    );
+                    suspended
+                        && wait(h, Duration::from_millis(500), || {
+                            Status::current() == Status::Active
+                                && input::INSTALLS.load(Ordering::Acquire) > installs
+                        })
+                }
+                _ => {
+                    PostMessageW(monitor, super::input::RECONCILE, 1, h as isize);
+                    let sent = wait(h, Duration::from_millis(500), || {
+                        input::INSTALLS.load(Ordering::Acquire) > installs
+                            && RECEIVED.with_borrow(|r| !r.is_empty())
+                    });
+                    let release = RECEIVED.with_borrow_mut(|r| {
+                        let ok = r
+                            .iter()
+                            .map(|e| (e.edge, e.origin))
+                            .eq([(Edge::new(a, true), Origin::Socd)]);
+                        r.clear();
+                        ok
+                    });
+                    let rearmed =
+                        exercise(h, out, "missing_release_rearm", n, &[pass(a, true)], true)?
+                            == Some(true);
+                    sent && release
+                        && rearmed
+                        && wait(h, Duration::from_millis(500), || {
+                            Status::current() == Status::Active
+                        })
+                }
             };
-            Row{case,trial:n,step:0,input:Edge::new(0,true),callback:None,delivered:None,received:0,ok,hook_events:0,hook_last:None,actual:format!("control_ticks={}",qpc()-start)}.output(out)?;
-            if !ok{success=false;break}
+            Row {
+                case,
+                trial: n,
+                step: 0,
+                input: Edge::new(0, true),
+                callback: None,
+                delivered: None,
+                control: Some(qpc() - start),
+                received: 0,
+                ok,
+                hook_events: 0,
+                hook_last: None,
+                actual: String::new(),
+            }
+            .output(out)?;
+            if !ok {
+                success = false;
+                break;
+            }
         }
-        if !success{break}
+        if !success {
+            break;
+        }
     }
     DestroyWindow(alt);
     Ok(success)

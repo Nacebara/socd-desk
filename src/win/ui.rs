@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     ptr::{null, null_mut},
     sync::atomic::Ordering::Relaxed,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -31,6 +31,8 @@ const CLASS: &str = "SOCDDesk.Main.4";
 const TRAY: u32 = WM_APP + 20;
 const SHOW: u32 = WM_APP + 21;
 const UPDATE: u32 = WM_APP + 64;
+const CHECK_TIMER: usize = 1;
+const CHECK_DURATION: Duration = Duration::from_secs(10);
 struct Ui {
     h: HWND,
     d: Display,
@@ -39,6 +41,7 @@ struct Ui {
     unwritable: bool,
     worker: Option<Worker>,
     exercise: Exercise,
+    check_deadline: Option<Instant>,
     children: BTreeMap<i32, HWND>,
     hot_id: i32,
     hot_ok: bool,
@@ -150,6 +153,9 @@ impl Ui {
             .collect()
     }
     unsafe fn redraw(&mut self) {
+        if self.exercise.result != ResultState::Running {
+            self.stop_check_timer();
+        }
         if IsWindowVisible(self.h) == 0 || IsIconic(self.h) != 0 {
             return;
         }
@@ -161,7 +167,10 @@ impl Ui {
             Status::Hook
         };
         if self.d.notice.is_empty() && !self.hot_ok {
-            self.note("Горячая клавиша недоступна · измените её в настройках","Shortcut unavailable · change it in Settings");
+            self.note(
+                "Горячая клавиша недоступна · измените её в настройках",
+                "Shortcut unavailable · change it in Settings",
+            );
         }
         self.d.names = self.d.cfg.bindings.scans.map(|s| key_name(s));
         self.d.hot_label = shortcut_name(self.d.cfg.hotkey);
@@ -315,7 +324,8 @@ impl Ui {
             HOME => self.visit(View::Home),
             TEST => self.visit(View::Check),
             SETTINGS => self.visit(View::Settings),
-            MIN | CLOSE => self.hide(),
+            MIN => self.hide(false),
+            CLOSE => self.hide(true),
             POWER => self.toggle(),
             AXIS..=35 => {
                 let mut cfg = self.saved.clone();
@@ -431,16 +441,21 @@ impl Ui {
                     self.exercise.interrupt()
                 } else {
                     let (a, b, m) = self.actions();
-                    if self.d.status != Status::Active
+                    if !matches!(self.d.status, Status::Active | Status::AwaitingInput)
                         && !(m == Mode::Off
                             && matches!(self.d.status, Status::PairsOff | Status::Off))
                     {
                         self.d.notice = self.d.status_line()
                     } else if input::current_down(self.saved.bindings, self.h) != 0 {
                         self.note("Отпустите клавиши пары", "Release the pair keys")
-                    } else {
+                    } else if SetTimer(self.h, CHECK_TIMER, CHECK_DURATION.as_millis() as u32, None)
+                        != 0
+                    {
                         self.d.notice.clear();
+                        self.check_deadline = Some(Instant::now() + CHECK_DURATION);
                         self.exercise.start(a, b, m);
+                    } else {
+                        self.note("Не удалось запустить проверку", "Could not start the test");
                     }
                 }
             }
@@ -460,13 +475,30 @@ impl Ui {
         }
         self.redraw();
     }
-    unsafe fn hide(&mut self) {
+    unsafe fn stop_check_timer(&mut self) {
+        if self.check_deadline.take().is_some() {
+            KillTimer(self.h, CHECK_TIMER);
+        }
+    }
+    unsafe fn hide(&mut self, close: bool) {
         if !self.tray {
+            if close {
+                self.exit();
+            } else {
+                self.exercise.interrupt();
+                self.stop_check_timer();
+                self.preview(false);
+                ShowWindow(self.h, SW_MINIMIZE);
+            }
             return;
         }
         self.exercise.interrupt();
+        self.stop_check_timer();
         ShowWindow(self.h, SW_HIDE);
         self.preview(false);
+        if !close {
+            return;
+        }
         let marker = self.path.with_file_name("tray-hint");
         if !marker.exists() {
             let mut n = NOTIFYICONDATAW {
@@ -502,6 +534,7 @@ impl Ui {
             return;
         }
         self.stopping = true;
+        self.stop_check_timer();
         self.preview(false);
         let clean = self.worker.take().is_none_or(|mut w| w.stop());
         self.notify(NIM_DELETE);
@@ -599,7 +632,12 @@ impl Ui {
 }
 unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     match msg {
-        WM_PRINTCLIENT if w != 0 => { let mut r=RECT::default();GetClientRect(h,&mut r);desktop::blit(w as HDC,0,0,r.right,r.bottom);return 1 }
+        WM_PRINTCLIENT if w != 0 => {
+            let mut r = RECT::default();
+            GetClientRect(h, &mut r);
+            desktop::blit(w as HDC, 0, 0, r.right, r.bottom);
+            return 1;
+        }
         WM_PAINT => {
             let mut p = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut p);
@@ -659,9 +697,15 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             }
             input::STATUS_EVENT => {
                 u.d.status = Status::current();
-                if u.d.status==Status::Privilege {u.d.elevation_available=true;}
-                else if GetForegroundWindow()!=u.h {u.d.elevation_available=false;}
-                if !matches!(u.d.status, Status::Active | Status::Off | Status::PairsOff) {
+                if u.d.status == Status::Privilege {
+                    u.d.elevation_available = true;
+                } else if GetForegroundWindow() != u.h {
+                    u.d.elevation_available = false;
+                }
+                if !matches!(
+                    u.d.status,
+                    Status::Active | Status::AwaitingInput | Status::Off | Status::PairsOff
+                ) {
                     u.exercise.interrupt();
                 }
                 u.redraw();
@@ -684,9 +728,18 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                 u.redraw()
             }
             WM_HOTKEY if w == u.hot_id as usize => u.toggle(),
-            WM_CLOSE => u.hide(),
+            WM_CLOSE => u.hide(true),
             WM_ENDSESSION if w != 0 => u.exit(),
-            WM_SIZE if w == SIZE_MINIMIZED as usize => u.hide(),
+            WM_SIZE if w == SIZE_MINIMIZED as usize && u.tray => u.hide(false),
+            WM_TIMER if w == CHECK_TIMER => {
+                if u.check_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    u.exercise.interrupt();
+                    u.note("Время вышло. Начните заново.", "Time is up. Start again.");
+                    u.redraw();
+                }
+            }
             TRAY => match l as u32 {
                 WM_LBUTTONUP => u.visible(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -727,7 +780,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                     if u.d.view == View::Hotkey {
                         u.action(CANCEL)
                     } else {
-                        u.hide()
+                        u.hide(true)
                     }
                 } else if id == IDOK {
                     let focus = GetDlgCtrlID(GetFocus());
@@ -735,7 +788,9 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                         u.action(focus)
                     }
                 } else if u.children.contains_key(&id) {
-                    if GetKeyState(i32::from(VK_LBUTTON))<0 {u.keyboard_focus=false;}
+                    if GetKeyState(i32::from(VK_LBUTTON)) < 0 {
+                        u.keyboard_focus = false;
+                    }
                     u.action(id);
                 }
             }
@@ -788,7 +843,9 @@ pub fn run(tray_only: bool) -> i32 {
             let _ = std::fs::create_dir_all(&p);
             p.join("settings.ini")
         });
-        let first = path.as_ref().is_some_and(|p| !p.exists());
+        let first = path
+            .as_ref()
+            .is_some_and(|p| matches!(p.try_exists(), Ok(false)));
         let (cfg, notice, unwritable) = match path.as_deref().map(load).unwrap_or(Loaded::Blocked) {
             Loaded::Good(c) => (c, "", false),
             Loaded::Recovered => (
@@ -808,6 +865,7 @@ pub fn run(tray_only: bool) -> i32 {
                 true,
             ),
         };
+        let first = first && !unwritable;
         let class = WNDCLASSW {
             lpfnWndProc: Some(DefDlgProcW),
             cbWndExtra: DLGWINDOWEXTRA as i32,
@@ -835,6 +893,7 @@ pub fn run(tray_only: bool) -> i32 {
             unwritable,
             worker: None,
             exercise: Exercise::default(),
+            check_deadline: None,
             children: BTreeMap::new(),
             hot_id: 1,
             hot_ok: false,
