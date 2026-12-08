@@ -596,7 +596,14 @@ pub unsafe fn dispatch(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<isize>
                 w as HDC,
                 if matches!(
                     id,
-                    REASON | SCOPE | NOTICE | PAIRS_LABEL | MODE_LABEL | CHECK_INSTRUCTIONS | STATS | APP_LABEL
+                    REASON
+                        | SCOPE
+                        | NOTICE
+                        | PAIRS_LABEL
+                        | MODE_LABEL
+                        | CHECK_INSTRUCTIONS
+                        | STATS
+                        | APP_LABEL
                 ) {
                     SECONDARY
                 } else {
