@@ -9,6 +9,7 @@ pub fn initial(cfg: Config) -> Display {
         view: View::Home,
         cfg,
         status: Status::Starting,
+        elevation_available: false,
         names: ["A", "D", "W", "S"].map(str::to_owned),
         down: 0,
         output: 0,

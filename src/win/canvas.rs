@@ -119,7 +119,7 @@ impl Session {
             no_thread: 0,
             no_codecs: 0,
         };
-        (unsafe { GdiplusStartup(&mut t, &v, null_mut()) } == 0).then_some(Self(t))
+        (unsafe { GdiplusStartup(&mut t, &v, null_mut()) } == 0).then(||Self(t))
     }
 }
 impl Drop for Session {
@@ -184,7 +184,7 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
             } else {
                 use windows_sys::Win32::Graphics::Gdi::*;
                 let index = match c {
-                    BG | PANEL | RAISED => COLOR_WINDOW,
+                    BG | PANEL | RAISED | 0xff2a2e38 | 0xff090a0d => COLOR_WINDOW,
                     ORANGE | END => COLOR_HIGHLIGHT,
                     INK => COLOR_HIGHLIGHTTEXT,
                     _ => COLOR_WINDOWTEXT,
@@ -217,7 +217,7 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
                         GdipAddPathArc(p, x, y, d, d, a, 90.);
                     }
                     GdipClosePathFigure(p);
-                    if *fill != 0 {
+                    if *fill != 0 && (!high || fill>>24==0xff) {
                         let mut b = null_mut();
                         if *fill == ORANGE && !high {
                             GdipCreateLineBrush(
@@ -264,7 +264,9 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
                     GdipSetStringFormatLineAlign(sf, 1);
                     GdipSetStringFormatTrimming(sf, 3);
                     let mut b = null_mut();
-                    GdipCreateSolidFill(color(*c), &mut b);
+                    if *c==END && !high {
+                        GdipCreateLineBrush(&Point{x:r.x,y:r.y},&Point{x:r.x+r.w,y:r.y+r.h},ORANGE,END,0,&mut b);
+                    } else { GdipCreateSolidFill(color(if high && *c==END{TEXT}else{*c}), &mut b); }
                     let w = s.encode_utf16().collect::<Vec<_>>();
                     GdipDrawString(g, w.as_ptr(), w.len() as i32, f, r, sf, b);
                     GdipDeleteBrush(b);

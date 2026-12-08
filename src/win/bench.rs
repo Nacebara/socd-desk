@@ -418,7 +418,7 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
 }
 
 unsafe fn recovery(h:HWND,out:&mut File,trials:usize)->std::io::Result<bool>{
-    use windows_sys::Win32::System::{RemoteDesktop::{WTS_SESSION_LOCK,WTS_SESSION_UNLOCK},Threading::GetCurrentProcessId};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     let monitor=FindWindowW(wide("SOCDDesk.Input.4").as_ptr(),std::ptr::null());
     let mut pid=0;
     GetWindowThreadProcessId(monitor,&mut pid);

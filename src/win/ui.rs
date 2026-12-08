@@ -160,6 +160,9 @@ impl Ui {
         } else {
             Status::Hook
         };
+        if self.d.notice.is_empty() && !self.hot_ok {
+            self.note("Горячая клавиша недоступна · измените её в настройках","Shortcut unavailable · change it in Settings");
+        }
         self.d.names = self.d.cfg.bindings.scans.map(|s| key_name(s));
         self.d.hot_label = shortcut_name(self.d.cfg.hotkey);
         self.d.counters = [
@@ -212,7 +215,7 @@ impl Ui {
             );
             return false;
         }
-        let rebind = !self.hot_ok || cfg.hotkey != self.saved.hotkey;
+        let rebind = cfg.hotkey != self.saved.hotkey;
         let new_id = 3 - self.hot_id;
         if rebind && !bind(self.h, new_id, cfg.hotkey) {
             self.note(
@@ -308,7 +311,6 @@ impl Ui {
         }
     }
     unsafe fn action(&mut self, id: i32) {
-        self.keyboard_focus = false;
         match id {
             HOME => self.visit(View::Home),
             TEST => self.visit(View::Check),
@@ -657,6 +659,8 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             }
             input::STATUS_EVENT => {
                 u.d.status = Status::current();
+                if u.d.status==Status::Privilege {u.d.elevation_available=true;}
+                else if GetForegroundWindow()!=u.h {u.d.elevation_available=false;}
                 if !matches!(u.d.status, Status::Active | Status::Off | Status::PairsOff) {
                     u.exercise.interrupt();
                 }
@@ -731,6 +735,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                         u.action(focus)
                     }
                 } else if u.children.contains_key(&id) {
+                    if GetKeyState(i32::from(VK_LBUTTON))<0 {u.keyboard_focus=false;}
                     u.action(id);
                 }
             }

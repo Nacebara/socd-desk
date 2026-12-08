@@ -47,6 +47,7 @@ pub struct Display {
     pub view: View,
     pub cfg: Config,
     pub status: Status,
+    pub elevation_available: bool,
     pub names: [String; 4],
     pub down: u8,
     pub output: u8,
@@ -341,7 +342,8 @@ impl Display {
             false,
             true,
         );
-        if self.status == Status::Privilege {
+        if self.status == Status::Privilege || self.elevation_available {
+            s.txt((36,357,240,22),t("Целевое окно запущено от администратора","Target window runs elevated"),12.,SECOND,false,true);
             s.btn(
                 ELEVATE,
                 (34, 381, 244, 30),
@@ -895,6 +897,8 @@ impl Display {
                     false,
                     false,
                 );
+                s.btn(FOLDER,(78,409,220,36),t("Папка настроек","Settings folder"),false);
+                s.btn(LICENSE,(307,409,151,36),t("Лицензия","License"),false);
                 s.btn(RELEASES, (78, 361, 140, 38), t("Релизы", "Releases"), false);
                 s.btn(
                     COPY,
