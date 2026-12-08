@@ -34,4 +34,5 @@ fn main() {
     assert!(status.success(), "Windows resource compilation failed");
     println!("cargo:rustc-link-arg={}", out.display());
     println!("cargo:rustc-link-arg=/MANIFEST:NO");
+    println!("cargo:rustc-link-arg=/Brepro");
 }

@@ -48,6 +48,18 @@ jobs:
           Get-AuthenticodeSignature socd-desk.exe | Select-Object Status | Out-File evidence/signature.txt
           python tools/package.py
           exit $LASTEXITCODE
+      - name: Repeat clean application build and compare bytes
+        shell: pwsh
+        run: |
+          $env:SOCD_BUILD_SHA = git rev-parse HEAD
+          cargo clean --release --target x86_64-pc-windows-msvc -p socd-desk
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit 1 }
+          $original=(Get-FileHash socd-desk.exe).Hash
+          $repeat=(Get-FileHash target/x86_64-pc-windows-msvc/release/socd-desk.exe).Hash
+          "first=$original", "repeat=$repeat" | Set-Content evidence/reproducibility.txt
+          if ($original -ne $repeat) { throw 'Repeated build differs' }
       - uses: actions/upload-artifact@v4
         with:
           name: SOCD-Desk-portable
@@ -57,8 +69,9 @@ jobs:
         run: |
           $p = Start-Process ./socd-desk.exe '--render-all evidence/renders' -Wait -PassThru
           if ($p.ExitCode -ne 0 -or (Get-ChildItem evidence/renders/*.png).Count -ne 128) { throw 'PNG export incomplete' }
-          ./tools/capture-window.ps1 -Exe ./socd-desk.exe -Out ./evidence/first-launch.png
+          powershell -NoProfile -ExecutionPolicy RemoteSigned -File ./tools/capture-window.ps1 -Exe ./socd-desk.exe -Out ./evidence/first-launch.png
       - name: Validate desktop delivery
+        if: always() && hashFiles('socd-desk.exe') != ''
         shell: pwsh
         run: |
           $p = Start-Process ./socd-desk.exe '--selftest evidence/selftest.csv' -PassThru

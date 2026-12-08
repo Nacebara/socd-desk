@@ -10,7 +10,7 @@ use crate::{config::Config, engine::Mode, runtime::Edge};
 use std::{
     cell::RefCell,
     fs::File,
-    io::Write,
+    io::{BufWriter,Write},
     path::Path,
     ptr::null_mut,
     sync::atomic::Ordering,
@@ -105,7 +105,7 @@ struct Row {
 }
 
 impl Row {
-    fn output(&self, out: &mut File) -> std::io::Result<()> {
+    fn output(&self, out: &mut BufWriter<File>) -> std::io::Result<()> {
         let micros = |ticks: Option<i64>| {
             ticks.map_or(String::new(), |v| {
                 format!("{:.3}", v as f64 * 1.0e6 / frequency() as f64)
@@ -177,7 +177,7 @@ fn sequence(a: u8, b: u8, mode: Mode) -> [Step; 4] {
 
 unsafe fn exercise(
     hwnd: HWND,
-    out: &mut File,
+    out: &mut BufWriter<File>,
     case: &'static str,
     trial: usize,
     steps: &[Step],
@@ -249,7 +249,7 @@ unsafe fn run_inner(path: &Path, benchmark: bool) -> std::io::Result<i32> {
     let Some((_lock, false)) = super::ui::instance() else {
         return Ok(3);
     };
-    let mut out = File::create(path)?;
+    let mut out = BufWriter::with_capacity(128*1024,File::create(path)?);
     writeln!(
         out,
         "case,trial,step,scan,edge,callback_us,delivery_us,received,ok,hook_events,hook_flags,hook_marker,actual"
@@ -289,7 +289,7 @@ unsafe fn run_inner(path: &Path, benchmark: bool) -> std::io::Result<i32> {
     status
 }
 
-unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32> {
+unsafe fn cases(h: HWND, out: &mut BufWriter<File>, benchmark: bool) -> std::io::Result<i32> {
     let mut cfg = Config::default();
     if !wait(h, Duration::from_millis(250), || GetForegroundWindow() == h)
         || input::current_down(cfg.bindings, h) != 0
@@ -417,7 +417,7 @@ unsafe fn cases(h: HWND, out: &mut File, benchmark: bool) -> std::io::Result<i32
     Ok(if ok { 0 } else { 1 })
 }
 
-unsafe fn recovery(h:HWND,out:&mut File,trials:usize)->std::io::Result<bool>{
+unsafe fn recovery(h:HWND,out:&mut BufWriter<File>,trials:usize)->std::io::Result<bool>{
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     let monitor=FindWindowW(wide("SOCDDesk.Input.4").as_ptr(),std::ptr::null());
     let mut pid=0;
@@ -435,6 +435,8 @@ unsafe fn recovery(h:HWND,out:&mut File,trials:usize)->std::io::Result<bool>{
         ];
         for (case,kind) in checks{
             if !pump(h){DestroyWindow(alt);return Ok(false)}
+            let a=Config::default().bindings.scans[0];
+            if kind==2 && exercise(h,out,"missing_release_press",n,&[pass(a,false)],true)?!=Some(true){DestroyWindow(alt);return Ok(false)}
             let resets=input::RESETS.load(Ordering::Acquire);
             let installs=input::INSTALLS.load(Ordering::Acquire);
             let start=qpc();
@@ -447,7 +449,10 @@ unsafe fn recovery(h:HWND,out:&mut File,trials:usize)->std::io::Result<bool>{
                     PostMessageW(monitor,WM_WTSSESSION_CHANGE,WTS_SESSION_UNLOCK as usize,0);
                     suspended && wait(h,Duration::from_millis(500),||Status::current()==Status::Active && input::INSTALLS.load(Ordering::Acquire)>installs)}
                 _=>{PostMessageW(monitor,super::input::RECONCILE,1,h as isize);
-                    wait(h,Duration::from_millis(500),||Status::current()==Status::Active && input::INSTALLS.load(Ordering::Acquire)>installs)}
+                    let sent=wait(h,Duration::from_millis(500),||input::INSTALLS.load(Ordering::Acquire)>installs && RECEIVED.with_borrow(|r|!r.is_empty()));
+                    let release=RECEIVED.with_borrow_mut(|r|{let ok=r.iter().map(|e|(e.edge,e.origin)).eq([(Edge::new(a,true),Origin::Socd)]);r.clear();ok});
+                    let rearmed=exercise(h,out,"missing_release_rearm",n,&[pass(a,true)],true)?==Some(true);
+                    sent && release && rearmed && wait(h,Duration::from_millis(500),||Status::current()==Status::Active)}
             };
             Row{case,trial:n,step:0,input:Edge::new(0,true),callback:None,delivered:None,received:0,ok,hook_events:0,hook_last:None,actual:format!("control_ticks={}",qpc()-start)}.output(out)?;
             if !ok{success=false;break}
