@@ -56,7 +56,7 @@ struct Ui {
     tray_v4: bool,
     taskbar_message: u32,
     stopping: bool,
-    settings_positions: Option<[Position; 21]>,
+    settings_positions: Option<[Position; 22]>,
     scroll_max: i32,
     scroll_offset: i32,
 }
@@ -87,10 +87,10 @@ impl Ui {
     fn status_text(&self) -> (&str, String) {
         let status = self.status();
         let title = match status {
-            Status::Active => self.tr("Snap Tap активен", "Snap Tap is active"),
-            Status::Off | Status::PairsOff => self.tr("Snap Tap выключен", "Snap Tap is off"),
+            Status::Active => self.tr("Активно", "Active"),
+            Status::Off | Status::PairsOff => self.tr("Выключено", "Off"),
             Status::Starting => self.tr("Подключаем клавиатуру", "Connecting keyboard"),
-            _ => self.tr("Обработка на паузе", "Processing paused"),
+            _ => self.tr("Пауза", "Paused"),
         };
         let reason = match status {
             Status::Starting => self.tr(
@@ -101,10 +101,7 @@ impl Ui {
                 "Нажмите любую клавишу для проверки обработчика",
                 "Press any key to confirm keyboard processing",
             ),
-            Status::Active => self.tr(
-                "Последняя клавиша в паре получает приоритет",
-                "The last key pressed in each pair wins",
-            ),
+            Status::Active => self.tr("Клавиши обрабатываются", "Processing keyboard input"),
             Status::Off => self.tr("Клавиши работают как обычно", "Keys work as usual"),
             Status::PairsOff => self.tr(
                 "Выберите режим хотя бы для одной пары",
@@ -127,20 +124,14 @@ impl Ui {
                 "The current desktop or session is unavailable",
             ),
             Status::NoKeyboard => self.tr("Подключите клавиатуру", "Connect a keyboard"),
-            Status::Multiple => {
-                let n = input::KEYBOARDS.load(Relaxed);
-                return (
-                    title,
-                    format!(
-                        "{}{n}{}",
-                        self.tr("Клавиатурных интерфейсов: ", "Keyboard interfaces: "),
-                        self.tr(
-                            ". Оставьте одну клавиатуру.",
-                            ". Connect only one keyboard."
-                        )
-                    ),
-                );
-            }
+            Status::Multiple => self.tr(
+                "Снимите «Требовать одну клавиатуру» в настройках.",
+                "Turn off “Require a single keyboard” in Settings.",
+            ),
+            Status::SharedKey => self.tr(
+                "Отпустите клавиши пар на обеих клавиатурах.",
+                "Release the pair keys on both keyboards.",
+            ),
             Status::Monitoring => self.tr(
                 "Windows не предоставила доступ к контролю клавиатуры",
                 "Keyboard monitoring is unavailable",
@@ -162,14 +153,15 @@ impl Ui {
                 "Keyboard detection is unavailable in this remote session",
             ),
         };
-        let reason = if status == Status::Active && self.cfg.bindings.modes != [Mode::Last; 2] {
-            self.tr(
-                "Правила для каждой пары показаны ниже",
-                "Each pair uses the mode shown below",
-            )
-        } else {
-            reason
-        };
+        let count = input::KEYBOARDS.load(Relaxed);
+        if status == Status::Active && count > 1 {
+            let text = if self.cfg.english {
+                format!("All keyboards · {count} interfaces")
+            } else {
+                format!("Все клавиатуры · интерфейсов {count}")
+            };
+            return (title, text);
+        }
         (title, reason.to_owned())
     }
 
@@ -206,8 +198,8 @@ impl Ui {
         }
         let scope = if self.cfg.apps.is_empty() {
             self.tr(
-                "Область действия · все обычные окна",
-                "Scope · all standard windows",
+                "Приложения · все обычные окна",
+                "Applications · all standard windows",
             )
             .to_owned()
         } else {
@@ -363,6 +355,7 @@ impl Ui {
         SendDlgItemMessageW(self.h, APPS, EM_SETLIMITTEXT, 12000, 0);
         text(self.h, APPS, &self.cfg.apps.join("\r\n"));
         check(self.h, STARTUP, startup_configured());
+        check(self.h, STRICT_KEYBOARD, self.cfg.strict_keyboard);
         check(self.h, BEEP, self.cfg.beep);
         check(self.h, DIAG, self.cfg.diagnostics);
         combo(
@@ -382,6 +375,10 @@ impl Ui {
                 ),
             ),
             (ADD_APP, self.tr("Добавить EXE", "Add EXE")),
+            (
+                STRICT_KEYBOARD,
+                self.tr("Требовать одну клавиатуру", "Require a single keyboard"),
+            ),
             (STARTUP, self.tr("Автозапуск", "Start at sign-in")),
             (BEEP, self.tr("Звук", "Sound")),
             (
@@ -433,8 +430,12 @@ impl Ui {
     unsafe fn toggle(&mut self) {
         self.exercise.interrupt();
         self.cfg.enabled = !self.cfg.enabled;
-        if self.cfg.enabled && self.worker.is_none() {
-            self.worker = Worker::start(&self.cfg, self.h, false);
+        if self.cfg.enabled {
+            if let Some(worker) = &mut self.worker {
+                worker.restart_observer_if_needed();
+            } else {
+                self.worker = Worker::start(&self.cfg, self.h, false);
+            }
         }
         self.publish();
         self.notice.clear();
@@ -474,6 +475,7 @@ impl Ui {
             .map(str::to_owned)
             .collect();
         proposed.english = selected(self.h, LANG) == Some(1);
+        proposed.strict_keyboard = checked(self.h, STRICT_KEYBOARD);
         proposed.beep = checked(self.h, BEEP);
         proposed.diagnostics = checked(self.h, DIAG);
         if !proposed.valid() {
@@ -1076,7 +1078,7 @@ unsafe fn start(tray_only: bool) -> i32 {
         return 2;
     }
     paint::init(h);
-    for id in [STARTUP, BEEP, DIAG] {
+    for id in [STARTUP, BEEP, DIAG, STRICT_KEYBOARD] {
         SetWindowSubclass(GetDlgItem(h, id), Some(paint::checkbox), 1, 0);
     }
     with_ui(|ui| {

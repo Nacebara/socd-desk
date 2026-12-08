@@ -78,6 +78,10 @@ jobs:
             'PASS' | Set-Content dist/selftest-status.txt
             Get-Content dist/selftest.csv
           }
+      - name: Capture the actual main window on the runner
+        if: success() && github.event_name == 'pull_request'
+        shell: pwsh
+        run: ./tools/capture-window.ps1 -Exe ./dist/socd-desk.exe -Out ./dist/main-window.png
       - uses: actions/upload-artifact@v4
         if: always()
         with:

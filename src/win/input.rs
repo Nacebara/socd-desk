@@ -53,6 +53,7 @@ pub enum Status {
     Desktop,
     NoKeyboard,
     Multiple,
+    SharedKey,
     Monitoring,
     Held,
     Delivery,
@@ -63,7 +64,7 @@ pub enum Status {
 }
 impl Status {
     pub fn current() -> Self {
-        const STATES: [Status; 16] = [
+        const STATES: [Status; 17] = [
             Status::Starting,
             Status::Active,
             Status::Off,
@@ -73,6 +74,7 @@ impl Status {
             Status::Desktop,
             Status::NoKeyboard,
             Status::Multiple,
+            Status::SharedKey,
             Status::Monitoring,
             Status::Held,
             Status::Delivery,
@@ -126,6 +128,7 @@ struct Profile {
     apps: Vec<Vec<u16>>,
     enabled: bool,
     diagnostics: bool,
+    strict_keyboard: bool,
     surface: Surface,
     generation: u64,
 }
@@ -140,6 +143,7 @@ impl Profile {
                 .collect(),
             enabled: cfg.enabled,
             diagnostics: cfg.diagnostics,
+            strict_keyboard: cfg.strict_keyboard,
             surface,
             generation,
         }
@@ -179,6 +183,13 @@ impl Worker {
             thread: Some(thread),
             monitor,
         })
+    }
+
+    pub fn restart_observer_if_needed(&mut self) {
+        if self.monitor.as_mut().is_none_or(|m| !m.running()) {
+            self.monitor.take();
+            self.monitor = Monitor::start(self.window);
+        }
     }
 
     pub fn apply(&self, cfg: &Config, surface: Surface) {
@@ -262,6 +273,7 @@ struct Context {
     observed: u8,
     raw_held: u8,
     raw_up: u8,
+    sources: SourceKeys,
     epoch: u64,
     health: Health,
     health_pending: bool,
@@ -430,12 +442,7 @@ unsafe fn refresh(force: bool, replace: bool) {
         let in_scope = check_window || c.profile.apps.is_empty() || path.is_some_and(|p| {
             c.profile.apps.iter().any(|entry| CompareStringOrdinal(p.as_ptr(), p.len() as i32, entry.as_ptr(), entry.len() as i32, 1) == CSTR_EQUAL)
         });
-        let (topology_status,count) = match c.topology {
-            Topology::Unknown => (Status::Monitoring,0),
-            Topology::Empty => (Status::NoKeyboard,0),
-            Topology::Single(_) => (Status::Active,1),
-            Topology::Ambiguous(n) => (Status::Multiple,n),
-        };
+        let (topology_status,count) = keyboard_policy(&c.topology, c.profile.strict_keyboard, c.sources.overlap);
         let previous_count = KEYBOARDS.swap(count, AcqRel);
         let monitoring = c.fixture || (c.raw_ok && c.wts_ok && c.focus_ok && c.desktop_ok);
         let remote = GetSystemMetrics(SM_REMOTESESSION) != 0;
@@ -499,6 +506,7 @@ unsafe fn refresh(force: bool, replace: bool) {
                 c.observed = known;
                 c.raw_held = 0;
                 c.raw_up = 0;
+                c.sources = SourceKeys::default();
             }
             if c.desktop {
                 let mask = if remap { 0 } else { raw_break };
@@ -513,7 +521,9 @@ unsafe fn refresh(force: bool, replace: bool) {
             && c.profile.bindings.modes != [Mode::Off; 2]
             && c.desktop
             && (c.focus_ok || c.fixture)
-            && (matches!(c.topology, Topology::Single(_)) || c.fixture);
+            && (c.fixture
+                || matches!(c.topology, Topology::Single(_))
+                || (!c.profile.strict_keyboard && matches!(c.topology, Topology::Ambiguous(_))));
         let remove = !c.hook.is_null() && (replace || !wanted);
         let old = if remove {
             std::mem::replace(&mut c.hook, null_mut())
@@ -668,11 +678,54 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     result
 }
 
+// Observed outside the hook. Entries exist only for devices holding a bound key.
+// Repeats from one device are idempotent. A duplicate on another device is
+// ambiguous to the hook; pass through until all observed pair keys are up.
+#[derive(Default)]
+struct SourceKeys {
+    down: std::collections::BTreeMap<usize, u8>,
+    overlap: bool,
+}
+
+impl SourceKeys {
+    fn edge(&mut self, device: usize, bit: u8, up: bool) -> u8 {
+        if up {
+            if let Some(keys) = self.down.get_mut(&device) {
+                *keys &= !bit;
+                if *keys == 0 {
+                    self.down.remove(&device);
+                }
+            }
+        } else {
+            *self.down.entry(device).or_default() |= bit;
+        }
+        let mut held = 0;
+        for keys in self.down.values().copied() {
+            self.overlap |= held & keys != 0;
+            held |= keys;
+        }
+        self.overlap &= held != 0;
+        held
+    }
+}
+
+fn keyboard_policy(topology: &Topology, strict: bool, overlap: bool) -> (Status, u32) {
+    match *topology {
+        Topology::Unknown => (Status::Monitoring, 0),
+        Topology::Empty => (Status::NoKeyboard, 0),
+        Topology::Single(_) => (Status::Active, 1),
+        Topology::Ambiguous(n) if strict => (Status::Multiple, n),
+        Topology::Ambiguous(n) if overlap => (Status::SharedKey, n),
+        Topology::Ambiguous(n) => (Status::Active, n),
+    }
+}
+
 unsafe fn raw_key(device: usize, event: usize) {
     let time = (event >> 32) as u32;
     let flags = (event >> 16) as u16;
     let scan = event as u16;
     let mut missing = false;
+    let mut scope_changed = false;
     let known = with_context(|c| {
         if c.fixture || !c.desktop {
             return true;
@@ -681,7 +734,7 @@ unsafe fn raw_key(device: usize, event: usize) {
             if h != device {
                 return false;
             }
-        } else {
+        } else if c.profile.strict_keyboard || !matches!(c.topology, Topology::Ambiguous(_)) {
             return true;
         }
         if !c.hook.is_null() {
@@ -694,14 +747,25 @@ unsafe fn raw_key(device: usize, event: usize) {
         if flags & (RI_KEY_E0 | RI_KEY_E1) as u16 == 0 {
             if let Some(i) = c.input.index(u32::from(scan)) {
                 let bit = 1 << i;
-                if flags & RI_KEY_BREAK as u16 != 0 {
+                let up = flags & RI_KEY_BREAK as u16 != 0;
+                let was_overlap = c.sources.overlap;
+                if matches!(c.topology, Topology::Ambiguous(_)) {
+                    if c.input.bindings.modes[i / 2] == Mode::Off {
+                        return true;
+                    }
+                    c.raw_held = c.sources.edge(device, bit, up);
+                    scope_changed = c.sources.overlap != was_overlap;
+                } else if up {
                     c.raw_held &= !bit;
+                } else {
+                    c.raw_held |= bit;
+                }
+                if c.raw_held & bit == 0 {
                     c.raw_up |= bit;
                     if (c.observed | c.input.physical() | c.input.barrier) & bit != 0 {
                         c.health_later();
                     }
                 } else {
-                    c.raw_held |= bit;
                     c.raw_up &= !bit;
                 }
             }
@@ -720,6 +784,8 @@ unsafe fn raw_key(device: usize, event: usize) {
             c.announce();
         });
         refresh(true, true);
+    } else if scope_changed {
+        refresh(true, false);
     }
 }
 
@@ -757,10 +823,12 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                     _ => Topology::Unknown,
                 };
                 c.raw_ok = next != Topology::Unknown;
-                let changed = next != c.topology;
+                // A notification can replace one keyboard while the count stays equal.
+                let changed = next != c.topology || matches!(next, Topology::Ambiguous(_));
                 c.topology = next;
                 if changed {
                     c.input.reset(0);
+                    c.sources = SourceKeys::default();
                     c.raw_held = 0;
                     c.raw_up = 0;
                     c.observed = 0;
@@ -937,6 +1005,7 @@ unsafe fn worker_main(
             observed: 0,
             raw_held: 0,
             raw_up: 0,
+            sources: SourceKeys::default(),
             epoch: 0,
             health: Health::default(),
             health_pending: false,
@@ -988,6 +1057,25 @@ mod tests {
     use super::*;
     use crate::win::monitor::classify_keyboards;
     use windows_sys::Win32::UI::Input::{RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+    #[test]
+    fn laptop_receiver_and_shared_keys() {
+        let topology = Topology::Ambiguous(3);
+        assert_eq!(keyboard_policy(&topology, false, false), (Status::Active, 3));
+        assert_eq!(keyboard_policy(&topology, true, false), (Status::Multiple, 3));
+        let mut keys = SourceKeys::default();
+        for (device, bit) in [(7, 1), (7, 1), (9, 2)] {
+            keys.edge(device, bit, false);
+        }
+        assert!(!keys.overlap);
+        assert_eq!(keys.edge(9, 1, false), 3);
+        assert_eq!(keyboard_policy(&topology, false, keys.overlap), (Status::SharedKey, 3));
+        assert_eq!(keys.edge(7, 1, true), 3);
+        assert_eq!(keys.edge(9, 1, true), 2);
+        assert!(keys.overlap);
+        assert_eq!(keys.edge(9, 2, true), 0);
+        assert!(!keys.overlap);
+    }
+
     #[test]
     fn old_raw_backlog_cannot_confirm_removed_hook() {
         let mut health = Health::default();

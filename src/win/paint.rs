@@ -172,7 +172,7 @@ pub unsafe fn fonts(h: HWND) {
         NAV_HOME..=NAV_SETTINGS,
         STATUS..=NOTICE,
         CHECK_TITLE..=CHECK_RECEIVED,
-        SETTINGS_TITLE..=SETTINGS_NOTICE,
+        SETTINGS_TITLE..=STRICT_KEYBOARD,
     ];
     for group in groups {
         for id in group {
@@ -295,7 +295,7 @@ unsafe fn parent(h: HWND, dc: HDC, p: Palette) {
                 stroke,
             );
             if !p.contrast {
-                let dot = dialog_rect(h, 20, 56, 24, 61);
+                let dot = dialog_rect(h, 20, 55, 24, 60);
                 let b = CreateSolidBrush(s.status_color);
                 let prev = SelectObject(dc, b);
                 let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));

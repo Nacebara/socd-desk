@@ -50,6 +50,7 @@ pub const REFRESH: i32 = 1117;
 pub const SAVE: i32 = 1118;
 pub const RESET_DRAFT: i32 = 1119;
 pub const SETTINGS_NOTICE: i32 = 1120;
+pub const STRICT_KEYBOARD: i32 = 1121;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -77,7 +78,7 @@ pub unsafe fn dialog_rect(h: HWND, left: i32, top: i32, right: i32, bottom: i32)
     MapDialogRect(h, &mut rect);
     rect
 }
-const SETTINGS_CONTROLS: [i32; 21] = [
+const SETTINGS_CONTROLS: [i32; 22] = [
     SETTINGS_TITLE,
     KEY1,
     KEY1 + 1,
@@ -99,13 +100,14 @@ const SETTINGS_CONTROLS: [i32; 21] = [
     SAVE,
     RESET_DRAFT,
     SETTINGS_NOTICE,
+    STRICT_KEYBOARD,
 ];
 
 pub unsafe fn show(h: HWND, view: View) {
     for (first, last, visible) in [
         (STATUS, NOTICE, view == View::Home),
         (CHECK_TITLE, CHECK_RECEIVED, view == View::Check),
-        (SETTINGS_TITLE, SETTINGS_NOTICE, view == View::Settings),
+        (SETTINGS_TITLE, STRICT_KEYBOARD, view == View::Settings),
     ] {
         for id in first..=last {
             ShowWindow(GetDlgItem(h, id), if visible { SW_SHOWNA } else { SW_HIDE });
@@ -118,7 +120,7 @@ pub struct Position {
     y: i32,
 }
 
-pub unsafe fn settings_positions(h: HWND) -> [Position; 21] {
+pub unsafe fn settings_positions(h: HWND) -> [Position; 22] {
     use std::ptr::null_mut;
     use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::MapWindowPoints};
     let unit = dialog_rect(h, 0, 0, 328, 324);
@@ -137,7 +139,7 @@ pub unsafe fn settings_positions(h: HWND) -> [Position; 21] {
     })
 }
 
-pub unsafe fn position_settings(h: HWND, positions: &[Position; 21], offset: i32) {
+pub unsafe fn position_settings(h: HWND, positions: &[Position; 22], offset: i32) {
     let area = dialog_rect(h, 0, 39, 328, 324);
     for (id, pos) in SETTINGS_CONTROLS.into_iter().zip(positions) {
         let control = GetDlgItem(h, id);
@@ -197,7 +199,7 @@ pub unsafe fn resize(h: HWND, view: View) -> i32 {
         match view {
             View::Home => 207,
             View::Check => 198,
-            View::Settings => 324,
+            View::Settings => 339,
         },
     );
     AdjustWindowRectExForDpi(
