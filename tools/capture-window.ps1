@@ -12,6 +12,7 @@ public static class WindowCapture {
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
   [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+  [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr p, uint flags);
 }
 '@
 [WindowCapture]::SetProcessDPIAware() | Out-Null
@@ -50,7 +51,7 @@ try {
         $elapsed=[Diagnostics.Stopwatch]::StartNew()
         Start-Sleep -Seconds 2
         $p.Refresh()
-        [pscustomobject]@{view=$View; interval_ms=$elapsed.Elapsed.TotalMilliseconds; ui_process_cpu_ms=$p.TotalProcessorTime.TotalMilliseconds-$cpu; working_set=$p.WorkingSet64; private_bytes=$p.PrivateMemorySize64; handles=$p.HandleCount}
+        [pscustomobject]@{view=$View; interval_ms=$elapsed.Elapsed.TotalMilliseconds; ui_process_cpu_ms=$p.TotalProcessorTime.TotalMilliseconds-$cpu; working_set=$p.WorkingSet64; private_bytes=$p.PrivateMemorySize64; handles=$p.HandleCount; gdi_objects=[WindowCapture]::GetGuiResources($p.Handle,0)}
     }
     $dir=Split-Path -Parent $Out
     $samples=@()
@@ -63,8 +64,10 @@ try {
     if ([WindowCapture]::GetDlgItem($h,20) -eq 0) { throw 'Onboarding did not reach Home' }
     Capture (Join-Path $dir live-home.png)
     Press 11
+    Start-Sleep -Milliseconds 180
     Capture (Join-Path $dir live-check.png)
     Press 12
+    Start-Sleep -Milliseconds 180
     Capture (Join-Path $dir live-settings.png)
     Add-Type -AssemblyName UIAutomationClient
     $auto=[Windows.Automation.AutomationElement]::FromHandle($h)
@@ -74,7 +77,11 @@ try {
     if ($names -notcontains 'Применить') {throw 'Apply inaccessible by name'}
     $samples+=MemorySample 'settings'
     for ($i=0;$i -lt 12;$i++) { Press 10; Press 12 }
+    Start-Sleep -Milliseconds 180
     $samples+=MemorySample 'settings-after-12-cycles'
+    if ($samples[1].gdi_objects -gt ($samples[0].gdi_objects + 4)) {
+        throw 'GDI objects accumulated during navigation'
+    }
     Press 14
     if ([WindowCapture]::IsWindowVisible($h)) {throw 'Close did not hide to tray'}
     $samples+=MemorySample 'tray'

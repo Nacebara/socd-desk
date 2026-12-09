@@ -10,11 +10,10 @@ use crate::{
     config::{permitted_scan, Config},
     engine::Mode,
     probe::{Exercise, Received, ResultState},
-    runtime::Edge,
+    runtime::{Bindings, Edge},
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
@@ -32,7 +31,16 @@ const TRAY: u32 = WM_APP + 20;
 const SHOW: u32 = WM_APP + 21;
 const UPDATE: u32 = WM_APP + 64;
 const CHECK_TIMER: usize = 1;
+const NAV_TIMER: usize = 2;
 const CHECK_DURATION: Duration = Duration::from_secs(10);
+const NAV_DURATION: Duration = Duration::from_millis(140);
+
+struct NavMotion {
+    from: (f32, f32),
+    to: (f32, f32),
+    start: Instant,
+}
+
 struct Ui {
     h: HWND,
     d: Display,
@@ -42,7 +50,9 @@ struct Ui {
     worker: Option<Worker>,
     exercise: Exercise,
     check_deadline: Option<Instant>,
-    children: BTreeMap<i32, HWND>,
+    controls: desktop::Controls,
+    nav_motion: Option<NavMotion>,
+    pointer_window: HWND,
     hot_id: i32,
     hot_ok: bool,
     tray: bool,
@@ -51,7 +61,7 @@ struct Ui {
     from: View,
     stopping: bool,
     keyboard_focus: bool,
-    active_preview: bool,
+    preview_bindings: Option<Bindings>,
 }
 thread_local! {static UI:RefCell<Option<Ui>>=const{RefCell::new(None)};}
 fn ui<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
@@ -114,7 +124,6 @@ impl Ui {
         if let Some(w) = &self.worker {
             w.apply(&self.saved, v);
         }
-        self.preview(false);
         self.preview(true);
     }
     unsafe fn preview(&mut self, visible: bool) {
@@ -122,8 +131,9 @@ impl Ui {
             && self.d.view == View::Home
             && IsWindowVisible(self.h) != 0
             && IsIconic(self.h) == 0;
-        if active != self.active_preview {
-            self.active_preview = active;
+        let bindings = active.then_some(self.saved.bindings);
+        if bindings != self.preview_bindings {
+            self.preview_bindings = bindings;
             preview::subscribe(
                 if active { self.h } else { null_mut() },
                 self.saved.bindings,
@@ -202,9 +212,28 @@ impl Ui {
         } else {
             0
         };
-        desktop::draw(self.h, &self.d, &mut self.children);
+        desktop::draw(self.h, &self.d, &mut self.controls);
     }
     unsafe fn visit(&mut self, v: View) {
+        let last = self.d.nav_indicator.or_else(|| self.d.view.indicator());
+        self.finish_nav();
+        self.d.pointer = None;
+        self.pointer_window = null_mut();
+        if let (Some(from), Some(to)) = (last, v.indicator()) {
+            if from != to
+                && IsWindowVisible(self.h) != 0
+                && IsIconic(self.h) == 0
+                && desktop::animations()
+                && SetTimer(self.h, NAV_TIMER, 15, None) != 0
+            {
+                self.d.nav_indicator = Some(from);
+                self.nav_motion = Some(NavMotion {
+                    from,
+                    to,
+                    start: Instant::now(),
+                });
+            }
+        }
         self.exercise = Exercise::default();
         self.d.view = v;
         self.d.cfg = self.saved.clone();
@@ -214,7 +243,33 @@ impl Ui {
         self.d.notice.clear();
         self.d.selected_app = 0;
         self.configure();
-        self.redraw();
+    }
+    unsafe fn finish_nav(&mut self) {
+        if self.nav_motion.take().is_some() {
+            KillTimer(self.h, NAV_TIMER);
+        }
+        self.d.nav_indicator = None;
+    }
+    unsafe fn step_nav(&mut self) {
+        let Some(motion) = &self.nav_motion else {
+            return;
+        };
+        let elapsed = motion.start.elapsed();
+        if IsWindowVisible(self.h) == 0 || IsIconic(self.h) != 0 {
+            self.finish_nav();
+            return;
+        }
+        if elapsed >= NAV_DURATION {
+            self.finish_nav();
+        } else {
+            let t = elapsed.as_secs_f32() / NAV_DURATION.as_secs_f32();
+            let eased = 1. - (1. - t).powi(3);
+            self.d.nav_indicator = Some((
+                motion.from.0 + (motion.to.0 - motion.from.0) * eased,
+                motion.from.1 + (motion.to.1 - motion.from.1) * eased,
+            ));
+        }
+        desktop::draw(self.h, &self.d, &mut self.controls);
     }
     unsafe fn persist(&mut self, cfg: Config) -> bool {
         if !cfg.valid() {
@@ -261,7 +316,22 @@ impl Ui {
         }
         let mut c = self.saved.clone();
         c.enabled = !c.enabled;
-        if self.persist(c) {
+        let draft = (self.d.view == View::Settings
+            || (self.d.view == View::Hotkey && self.from == View::Settings))
+            .then(|| self.d.cfg.clone());
+        let stopping = !c.enabled;
+        let persisted = self.persist(c);
+        if persisted || stopping {
+            if !persisted {
+                // A read-only or removed settings file must never trap the hook on.
+                self.saved.enabled = false;
+                self.d.cfg.enabled = false;
+                self.configure();
+            }
+            if let Some(mut draft) = draft {
+                draft.enabled = self.saved.enabled;
+                self.d.cfg = draft;
+            }
             if self.saved.enabled {
                 if let Some(w) = &mut self.worker {
                     w.restart_observer_if_needed()
@@ -289,14 +359,21 @@ impl Ui {
             choose_app(self.h)
         };
         if let Some(p) = picked {
-            if !self.d.cfg.apps.iter().any(|e| e.eq_ignore_ascii_case(&p)) {
-                self.d.cfg.apps.push(p);
+            let mut cfg = self.d.cfg.clone();
+            let selected = cfg.apps.iter().position(|e| e.eq_ignore_ascii_case(&p));
+            let selected = selected.unwrap_or_else(|| {
+                cfg.apps.push(p);
+                cfg.apps.len() - 1
+            });
+            if self.d.view == View::Home {
+                if !self.persist(cfg) {
+                    return;
+                }
+            } else {
+                self.d.cfg = cfg;
             }
             self.d.restricted = true;
-            self.d.selected_app = self.d.cfg.apps.len() - 1;
-            if self.d.view == View::Home {
-                self.persist(self.d.cfg.clone());
-            }
+            self.d.selected_app = selected;
         }
     }
     unsafe fn save_settings(&mut self) {
@@ -488,6 +565,9 @@ impl Ui {
         }
     }
     unsafe fn hide(&mut self, close: bool) {
+        self.finish_nav();
+        self.d.pointer = None;
+        self.pointer_window = null_mut();
         if !self.tray {
             if close {
                 self.exit();
@@ -532,6 +612,7 @@ impl Ui {
     }
     unsafe fn visible(&mut self) {
         ShowWindow(self.h, SW_RESTORE);
+        desktop::fit(self.h, desktop::dpi(self.h), None, false);
         SetForegroundWindow(self.h);
         self.preview(true);
         self.redraw();
@@ -541,6 +622,7 @@ impl Ui {
             return;
         }
         self.stopping = true;
+        self.finish_nav();
         self.stop_check_timer();
         self.preview(false);
         let clean = self.worker.take().is_none_or(|mut w| w.stop());
@@ -551,6 +633,19 @@ impl Ui {
         PostQuitMessage(i32::from(!clean));
     }
     unsafe fn intercept(&mut self, msg: &MSG, extra: usize) -> bool {
+        if msg.message == WM_LBUTTONDOWN
+            && self.keyboard_focus
+            && (msg.hwnd == self.h || GetParent(msg.hwnd) == self.h)
+        {
+            self.keyboard_focus = false;
+            PostMessageW(self.h, UPDATE, 0, 0);
+        }
+        if matches!(
+            msg.message,
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE
+        ) {
+            self.pointer_event(msg);
+        }
         if !matches!(
             msg.message,
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
@@ -609,7 +704,7 @@ impl Ui {
             self.redraw();
             return true;
         }
-        if msg.wParam == VK_TAB as usize {
+        if msg.message == WM_KEYDOWN && msg.wParam == VK_TAB as usize {
             self.keyboard_focus = true;
             PostMessageW(self.h, UPDATE, 0, 0);
         }
@@ -636,21 +731,59 @@ impl Ui {
         }
         false
     }
+
+    unsafe fn pointer_event(&mut self, msg: &MSG) {
+        let next = if msg.message == WM_MOUSELEAVE {
+            if self.pointer_window != msg.hwnd {
+                return;
+            }
+            None
+        } else if GetParent(msg.hwnd) == self.h {
+            let id = GetDlgCtrlID(msg.hwnd);
+            let pressed = msg.message == WM_LBUTTONDOWN
+                || (msg.message == WM_MOUSEMOVE && msg.wParam & 1 != 0);
+            self.controls.contains(id).then_some((id, pressed))
+        } else {
+            None
+        };
+        if next == self.d.pointer {
+            return;
+        }
+        if next.is_some() && self.pointer_window != msg.hwnd {
+            let mut leave = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: msg.hwnd,
+                dwHoverTime: 0,
+            };
+            if TrackMouseEvent(&mut leave) == 0 {
+                return;
+            }
+        }
+        self.pointer_window = if next.is_some() { msg.hwnd } else { null_mut() };
+        self.d.pointer = next;
+        desktop::draw(self.h, &self.d, &mut self.controls);
+    }
 }
 unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isize {
     match msg {
         WM_PRINTCLIENT if w != 0 => {
             let mut r = RECT::default();
             GetClientRect(h, &mut r);
-            desktop::blit(w as HDC, 0, 0, r.right, r.bottom);
+            desktop::blit(w as HDC, r, POINT::default());
             return 1;
         }
         WM_PAINT => {
             let mut p = PAINTSTRUCT::default();
             let dc = BeginPaint(h, &mut p);
-            let mut r = RECT::default();
-            GetClientRect(h, &mut r);
-            desktop::blit(dc, 0, 0, r.right, r.bottom);
+            desktop::blit(
+                dc,
+                p.rcPaint,
+                POINT {
+                    x: p.rcPaint.left,
+                    y: p.rcPaint.top,
+                },
+            );
             EndPaint(h, &p);
             return 1;
         }
@@ -665,24 +798,14 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                 y: i32::from((l >> 16) as u16 as i16),
             };
             ScreenToClient(h, &mut p);
-            let d = desktop::dpi(h);
+            let d = desktop::client_scale(h);
             if p.y >= 0 && p.y < desktop::px(40., d) && p.x < desktop::px(650., d) {
                 SetWindowLongPtrW(h, 0, HTCAPTION as isize);
                 return 1;
             }
         }
         WM_DPICHANGED if l != 0 => {
-            let r = &*(l as *const RECT);
-            let d = w as u16 as u32;
-            SetWindowPos(
-                h,
-                null_mut(),
-                r.left,
-                r.top,
-                desktop::px(760., d),
-                desktop::px(580., d),
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            desktop::fit(h, w as u16 as u32, Some(*(l as *const RECT)), false);
             PostMessageW(h, UPDATE, 0, 0);
             return 1;
         }
@@ -709,6 +832,15 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                 } else if GetForegroundWindow() != u.h {
                     u.d.elevation_available = false;
                 }
+                if u.preview_bindings.is_some() {
+                    let (physical, output) = preview::value();
+                    u.d.down = physical;
+                    u.d.output = if u.d.status == Status::Active {
+                        output
+                    } else {
+                        physical
+                    };
+                }
                 if !matches!(
                     u.d.status,
                     Status::Active | Status::AwaitingInput | Status::Off | Status::PairsOff
@@ -722,14 +854,28 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             }
             preview::CHANGED => {
                 let (p, o) = preview::value();
-                if u.active_preview {
+                if u.preview_bindings.is_some() {
                     u.d.down = p;
                     u.d.output = if u.d.status == Status::Active { o } else { p };
                     u.redraw();
                 }
             }
             SHOW => u.visible(),
-            UPDATE | WM_THEMECHANGED | WM_SETTINGCHANGE | WM_INPUTLANGCHANGE => u.redraw(),
+            UPDATE | WM_INPUTLANGCHANGE => u.redraw(),
+            WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+                if !desktop::animations() {
+                    u.finish_nav();
+                }
+                desktop::release();
+                if IsWindowVisible(h) != 0 && IsIconic(h) == 0 {
+                    desktop::fit(h, desktop::dpi(h), None, false);
+                    u.redraw();
+                }
+            }
+            WM_EXITSIZEMOVE => {
+                desktop::fit(h, desktop::dpi(h), None, false);
+                u.redraw();
+            }
             WM_ACTIVATE if w & 65535 == WA_INACTIVE as usize => {
                 u.exercise.interrupt();
                 u.redraw()
@@ -747,6 +893,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                     u.redraw();
                 }
             }
+            WM_TIMER if w == NAV_TIMER => u.step_nav(),
             TRAY => match l as u32 {
                 WM_LBUTTONUP => u.visible(),
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -768,7 +915,8 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                         Some(2) => {
                             u.visible();
                             if !u.first {
-                                u.visit(View::Settings)
+                                u.visit(View::Settings);
+                                u.redraw();
                             }
                         }
                         Some(3) => u.exit(),
@@ -791,13 +939,10 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                     }
                 } else if id == IDOK {
                     let focus = GetDlgCtrlID(GetFocus());
-                    if u.children.contains_key(&focus) {
+                    if u.controls.contains(focus) {
                         u.action(focus)
                     }
-                } else if u.children.contains_key(&id) {
-                    if GetKeyState(i32::from(VK_LBUTTON)) < 0 {
-                        u.keyboard_focus = false;
-                    }
+                } else if u.controls.contains(id) {
                     u.action(id);
                 }
             }
@@ -901,7 +1046,9 @@ pub fn run(tray_only: bool) -> i32 {
             worker: None,
             exercise: Exercise::default(),
             check_deadline: None,
-            children: BTreeMap::new(),
+            controls: desktop::Controls::default(),
+            nav_motion: None,
+            pointer_window: null_mut(),
             hot_id: 1,
             hot_ok: false,
             tray: false,
@@ -910,7 +1057,7 @@ pub fn run(tray_only: bool) -> i32 {
             from: View::Home,
             stopping: false,
             keyboard_focus: false,
-            active_preview: false,
+            preview_bindings: None,
         }));
         let h = CreateDialogParamW(
             module(),
@@ -929,19 +1076,7 @@ pub fn run(tray_only: bool) -> i32 {
             GWL_STYLE,
             (GetWindowLongPtrW(h, GWL_STYLE) as u32 & !WS_CAPTION) as isize,
         );
-        let dpi = desktop::dpi(h);
-        let (width, height) = (desktop::px(760., dpi), desktop::px(580., dpi));
-        let mut work = RECT::default();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work as *mut RECT).cast(), 0);
-        SetWindowPos(
-            h,
-            null_mut(),
-            work.left + ((work.right - work.left - width) / 2).max(0),
-            work.top + ((work.bottom - work.top - height) / 2).max(0),
-            width,
-            height,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
+        desktop::fit(h, desktop::dpi(h), None, true);
         ui(|u| {
             u.hot_ok = bind(h, 1, u.saved.hotkey);
             if !u.hot_ok {

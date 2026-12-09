@@ -13,7 +13,7 @@ def lum(name):
     return sum(k*linear(int(value[i:i+2],16)/255) for k,i in zip((.2126,.7152,.0722),(0,2,4)))
 out = csv.writer(sys.stdout)
 out.writerow(['text','background','ratio'])
-for fg,bgs in [('INK',['ORANGE','END']),('TEXT',['BG','PANEL','RAISED','SELECTED']),('SECOND',['BG','PANEL','RAISED']),('END',['PANEL']),('ORANGE',['PANEL'])]:
+for fg,bgs in [('INK',['ORANGE','END']),('TEXT',['BG','PANEL','RAISED','SELECTED']),('SECOND',['BG','PANEL','RAISED']),('END',['PANEL']),('ORANGE',['PANEL','POWER_FILL'])]:
     for bg in bgs:
         a,b = sorted((lum(fg),lum(bg)))
         ratio = (b+.05)/(a+.05)

@@ -244,6 +244,63 @@ mod tests {
     }
 
     #[test]
+    fn interleaved_axes_match_the_reference_for_every_mode_combination() {
+        let modes = [Mode::Off, Mode::Last, Mode::Neutral];
+        for horizontal in modes {
+            for vertical in modes {
+                let mut state = State::default();
+                state.bindings.modes = [horizontal, vertical];
+                let mut held = [Vec::new(), Vec::new()];
+                let mut delivered = 0u8;
+                let mut random = 0x6eed0e9du32;
+                for _ in 0..10_000 {
+                    random ^= random << 13;
+                    random ^= random >> 17;
+                    random ^= random << 5;
+                    let index = ((random >> 1) & 3) as usize;
+                    let up = random & 1 != 0;
+                    let axis = &mut held[index / 2];
+                    if up {
+                        axis.retain(|&key| key != index);
+                    } else if !axis.contains(&index) {
+                        axis.push(index);
+                    }
+
+                    let mut deliver = |key: usize, released: bool| {
+                        if released {
+                            delivered &= !(1 << key);
+                        } else {
+                            delivered |= 1 << key;
+                        }
+                    };
+                    match state.edge(index, up, true) {
+                        Action::Pass => deliver(index, up),
+                        Action::Suppress => {}
+                        Action::Send(batch) => {
+                            for edge in &batch.edges[..batch.len] {
+                                deliver(state.index(u32::from(edge.scan)).unwrap(), edge.up);
+                            }
+                        }
+                    }
+                    let expected =
+                        held.iter()
+                            .zip(state.bindings.modes)
+                            .fold(0, |mask, (keys, mode)| {
+                                mask | match mode {
+                                    Mode::Off => keys.iter().fold(0, |bits, key| bits | 1 << key),
+                                    Mode::Neutral if keys.len() == 2 => 0,
+                                    Mode::Last | Mode::Neutral => {
+                                        keys.last().map_or(0, |key| 1 << key)
+                                    }
+                                }
+                            });
+                    assert_eq!(delivered, expected, "modes {horizontal:?}/{vertical:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn physical_barrier_exits_after_release() {
         let mut s = State::default();
         s.set_held(1);

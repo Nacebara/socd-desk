@@ -1,6 +1,7 @@
 //! UI-thread-only Windows integration and retained backing bitmap.
 use super::{
-    canvas, inspect,
+    canvas::{self, HEIGHT, WIDTH},
+    inspect,
     scene::{Display, Hit},
     wide,
 };
@@ -17,10 +18,85 @@ use windows_sys::Win32::{
     UI::{Accessibility::*, HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
 };
 pub fn dpi(h: HWND) -> u32 {
-    unsafe { GetDpiForWindow(h) }.max(96)
+    match unsafe { GetDpiForWindow(h) } {
+        0 => 96,
+        dpi => dpi,
+    }
 }
 pub fn px(v: f32, d: u32) -> i32 {
     (v * d as f32 / 96.).round() as i32
+}
+pub unsafe fn client_scale(h: HWND) -> u32 {
+    let mut client = RECT::default();
+    GetClientRect(h, &mut client);
+    if client.right <= 0 {
+        return dpi(h);
+    }
+    ((client.right * 96 + WIDTH / 2) / WIDTH).max(1) as u32
+}
+
+fn fit_window(work: RECT, anchor: RECT, dpi: u32, center: bool) -> (i32, i32, i32, i32) {
+    let available_width = work.right - work.left;
+    let available_height = work.bottom - work.top;
+    let scale = dpi
+        .min((available_width * 96 / WIDTH).max(1) as u32)
+        .min((available_height * 96 / HEIGHT).max(1) as u32);
+    let width = px(WIDTH as f32, scale);
+    let height = px(HEIGHT as f32, scale);
+    let x = if center {
+        work.left + (available_width - width) / 2
+    } else {
+        anchor
+            .left
+            .clamp(work.left, (work.right - width).max(work.left))
+    };
+    let y = if center {
+        work.top + (available_height - height) / 2
+    } else {
+        anchor
+            .top
+            .clamp(work.top, (work.bottom - height).max(work.top))
+    };
+    (x, y, width, height)
+}
+
+pub unsafe fn fit(h: HWND, dpi: u32, suggested: Option<RECT>, center: bool) {
+    let mut anchor = RECT::default();
+    if let Some(r) = suggested {
+        anchor = r;
+    } else if GetWindowRect(h, &mut anchor) == 0 {
+        return;
+    }
+    let monitor = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return;
+    }
+    let (x, y, width, height) = fit_window(info.rcWork, anchor, dpi, center);
+    SetWindowPos(
+        h,
+        null_mut(),
+        x,
+        y,
+        width,
+        height,
+        SWP_NOZORDER | SWP_NOACTIVATE | if center { SWP_FRAMECHANGED } else { 0 },
+    );
+}
+
+pub unsafe fn animations() -> bool {
+    let mut enabled = 0i32;
+    !high()
+        && SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        ) != 0
+        && enabled != 0
 }
 pub unsafe fn high() -> bool {
     let mut h = HIGHCONTRASTW {
@@ -35,45 +111,177 @@ pub unsafe fn high() -> bool {
     ) != 0
         && h.dwFlags & HCF_HIGHCONTRASTON != 0
 }
-thread_local! {static FRAME:RefCell<(HBITMAP,u32)>=const{RefCell::new((null_mut(),96))};}
-pub unsafe fn release() {
-    FRAME.with_borrow_mut(|f| {
-        if !f.0.is_null() {
-            DeleteObject(f.0);
-            f.0 = null_mut();
-        }
-    });
+struct Surface {
+    dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
 }
-pub unsafe fn blit(dc: HDC, x: i32, y: i32, w: i32, h: i32) {
-    FRAME.with_borrow(|f| {
-        if !f.0.is_null() {
-            let mem = CreateCompatibleDC(dc);
-            if !mem.is_null() {
-                let old = SelectObject(mem, f.0);
-                BitBlt(dc, 0, 0, w, h, mem, x, y, SRCCOPY);
-                SelectObject(mem, old);
-                DeleteDC(mem);
+impl Surface {
+    unsafe fn new(image: canvas::Bitmap) -> Option<Self> {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let bitmap = image.handle();
+        let original = SelectObject(dc, bitmap);
+        if original.is_null() {
+            DeleteDC(dc);
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
             }
+            return None;
+        }
+        Some(Self {
+            dc,
+            bitmap,
+            original,
+        })
+    }
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+struct Frame {
+    surface: Surface,
+    marks: Vec<canvas::Mark>,
+    scale: u32,
+    high: bool,
+}
+thread_local! {static FRAME:RefCell<Option<Frame>>=const{RefCell::new(None)};}
+pub fn release() {
+    FRAME.replace(None);
+}
+pub unsafe fn blit(dc: HDC, from: RECT, to: POINT) {
+    FRAME.with_borrow(|frame| {
+        if let Some(frame) = frame {
+            BitBlt(
+                dc,
+                to.x,
+                to.y,
+                from.right - from.left,
+                from.bottom - from.top,
+                frame.surface.dc,
+                from.left,
+                from.top,
+                SRCCOPY,
+            );
         }
     });
 }
 pub unsafe fn paint_child(parent: HWND, item: &windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT) {
     let mut pt = POINT::default();
     MapWindowPoints(item.hwndItem, parent, &mut pt, 1);
-    blit(item.hDC, pt.x, pt.y, item.rcItem.right, item.rcItem.bottom);
+    blit(
+        item.hDC,
+        RECT {
+            left: pt.x,
+            top: pt.y,
+            right: pt.x + item.rcItem.right,
+            bottom: pt.y + item.rcItem.bottom,
+        },
+        POINT::default(),
+    );
 }
-pub unsafe fn draw(h: HWND, d: &Display, children: &mut BTreeMap<i32, HWND>) {
-    let scene = d.scene();
-    let scale = dpi(h);
-    let Some(image) = canvas::bitmap(&scene.marks, scale as f32 / 96., high()) else {
-        return;
+
+fn damage(
+    before: &[canvas::Mark],
+    after: &[canvas::Mark],
+    scale: u32,
+    bounds: RECT,
+) -> Option<RECT> {
+    let mut changed = RECT {
+        left: bounds.right,
+        top: bounds.bottom,
+        right: 0,
+        bottom: 0,
     };
-    let bitmap = image.handle();
-    if bitmap.is_null() {
-        return;
+    for i in 0..before.len().max(after.len()) {
+        let old = before.get(i);
+        let new = after.get(i);
+        if old != new {
+            for mark in old.into_iter().chain(new) {
+                let area = mark.pixel_bounds(scale as f32 / 96.);
+                changed.left = changed.left.min(area.left.max(0));
+                changed.top = changed.top.min(area.top.max(0));
+                changed.right = changed.right.max(area.right.min(bounds.right));
+                changed.bottom = changed.bottom.max(area.bottom.min(bounds.bottom));
+            }
+        }
     }
-    release();
-    FRAME.with_borrow_mut(|f| *f = (bitmap, scale));
+    (changed.left < changed.right && changed.top < changed.bottom).then_some(changed)
+}
+
+unsafe fn paint_frame(marks: Vec<canvas::Mark>, scale: u32, high: bool) -> Option<RECT> {
+    let bounds = RECT {
+        left: 0,
+        top: 0,
+        right: px(WIDTH as f32, scale),
+        bottom: px(HEIGHT as f32, scale),
+    };
+    let factor = scale as f32 / 96.;
+    FRAME.with_borrow_mut(|frame| {
+        if let Some(current) = frame
+            .as_mut()
+            .filter(|f| f.scale == scale && f.high == high)
+        {
+            let area = damage(&current.marks, &marks, scale, bounds)?;
+            // Patches share the scene's device transform, so text and strokes stay pixel-aligned.
+            if let Some(patch) = canvas::bitmap_region(&marks, factor, high, area)
+                .and_then(|image| Surface::new(image))
+            {
+                if BitBlt(
+                    current.surface.dc,
+                    area.left,
+                    area.top,
+                    area.right - area.left,
+                    area.bottom - area.top,
+                    patch.dc,
+                    0,
+                    0,
+                    SRCCOPY,
+                ) != 0
+                {
+                    current.marks = marks;
+                    return Some(area);
+                }
+            }
+        }
+        let surface = Surface::new(canvas::bitmap(&marks, factor, high)?)?;
+        *frame = Some(Frame {
+            surface,
+            marks,
+            scale,
+            high,
+        });
+        Some(bounds)
+    })
+}
+
+struct Control {
+    hwnd: HWND,
+    position: [i32; 4],
+    name: String,
+}
+#[derive(Default)]
+pub struct Controls {
+    children: BTreeMap<i32, Control>,
+    order: Vec<i32>,
+}
+impl Controls {
+    pub fn contains(&self, id: i32) -> bool {
+        id < 1000 && self.children.contains_key(&id)
+    }
+}
+
+pub unsafe fn draw(h: HWND, d: &Display, controls: &mut Controls) {
+    let scene = d.scene();
+    let scale = client_scale(h);
     let mut hits = scene.hits;
     // Native BUTTON and STATIC HWNDs expose the actual localized text to MSAA/UIA.
     // Noninteractive text lying inside a button already has an accessible button name.
@@ -97,21 +305,29 @@ pub unsafe fn draw(h: HWND, d: &Display, children: &mut BTreeMap<i32, HWND>) {
             });
         }
     }
-    children.retain(|id, child| {
+    let area = paint_frame(scene.marks, scale, high());
+    controls.children.retain(|id, child| {
         let keep = hits.iter().any(|i| i.id == *id);
         if !keep {
-            DestroyWindow(*child);
+            DestroyWindow(child.hwnd);
         }
         keep
     });
+    let mut retry_order = false;
+    let order: Vec<_> = hits
+        .iter()
+        .filter(|hit| hit.id < 1000)
+        .map(|hit| hit.id)
+        .collect();
     for hit in hits {
         let button = hit.id < 1000;
         let left = px(hit.r.x, scale);
         let top = px(hit.r.y, scale);
         let w = px(hit.r.x + hit.r.w, scale) - left;
         let height = px(hit.r.y + hit.r.h, scale) - top;
-        let hwnd = *children.entry(hit.id).or_insert_with(|| {
-            CreateWindowExW(
+        let position = [left, top, w, height];
+        let child = controls.children.entry(hit.id).or_insert_with(|| {
+            let hwnd = CreateWindowExW(
                 0,
                 wide(if button { "BUTTON" } else { "STATIC" }).as_ptr(),
                 null(),
@@ -130,23 +346,57 @@ pub unsafe fn draw(h: HWND, d: &Display, children: &mut BTreeMap<i32, HWND>) {
                 hit.id as usize as HMENU,
                 super::module(),
                 null(),
-            )
+            );
+            Control {
+                hwnd,
+                position,
+                name: String::new(),
+            }
         });
-        if hwnd.is_null() {
+        if child.hwnd.is_null() {
+            controls.children.remove(&hit.id);
+            retry_order = true;
             continue;
         }
-        SetWindowTextW(hwnd, wide(&hit.name).as_ptr());
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            left,
-            top,
-            w,
-            height,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+        if child.name != hit.name && SetWindowTextW(child.hwnd, wide(&hit.name).as_ptr()) != 0 {
+            child.name = hit.name;
+        }
+        if child.position != position
+            && SetWindowPos(
+                child.hwnd,
+                null_mut(),
+                left,
+                top,
+                w,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            ) != 0
+        {
+            child.position = position;
+        }
     }
-    RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    if controls.order != order || retry_order {
+        // IsDialogMessage walks native tab stops in their sibling Z order.
+        let mut after = HWND_TOP;
+        for id in &order {
+            if let Some(child) = controls.children.get(id) {
+                SetWindowPos(
+                    child.hwnd,
+                    after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                after = child.hwnd;
+            }
+        }
+        controls.order = if retry_order { Vec::new() } else { order };
+    }
+    if let Some(area) = area {
+        RedrawWindow(h, &area, null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+    }
 }
 pub unsafe fn open(h: HWND, arg: &str) -> bool {
     ShellExecuteW(
@@ -278,5 +528,59 @@ pub fn os_version() -> String {
         format!("{}.{}.{}", v.major, v.minor, v.build)
     } else {
         "unknown".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::Config,
+        win::{input::Status, renders},
+    };
+
+    #[test]
+    fn main_window_fits_a_secondary_1080p_monitor_at_200_percent() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        let anchor = RECT {
+            left: -50,
+            top: 200,
+            right: 1470,
+            bottom: 1360,
+        };
+        let (x, y, width, height) = fit_window(work, anchor, 192, false);
+        assert!(x >= work.left && y >= work.top);
+        assert_eq!(x + width, work.right);
+        assert_eq!(y + height, work.bottom);
+        assert!(width > WIDTH && height > HEIGHT);
+        assert_eq!(
+            fit_window(work, anchor, 96, true),
+            (-1340, 230, WIDTH, HEIGHT)
+        );
+    }
+
+    #[test]
+    fn a_key_preview_change_does_not_invalidate_the_window_shell() {
+        let mut display = renders::initial(Config::default());
+        display.status = Status::Active;
+        let original = display.scene();
+        display.down = 3;
+        display.output = 2;
+        let updated = display.scene();
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: WIDTH,
+            bottom: HEIGHT,
+        };
+        let area = damage(&original.marks, &updated.marks, 96, bounds).unwrap();
+        assert!(area.left >= 305 && area.top >= 113);
+        assert!(area.right <= 739 && area.bottom <= 422);
+        assert!(damage(&updated.marks, &updated.marks, 96, bounds).is_none());
     }
 }

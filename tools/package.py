@@ -2,11 +2,17 @@
 from pathlib import Path
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 import hashlib
+import re
 import sys
 out = Path('delivery')
 out.mkdir(exist_ok=True)
 signed = sys.argv[1:] == ['--signed']
-name = 'SOCD-Desk-0.5.0-' + ('signed' if signed else 'unsigned') + '-Windows-x64.zip'
+manifest = Path('Cargo.toml').read_text(encoding='utf-8')
+match = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?)"\s*$', manifest, re.M)
+if match is None:
+    raise SystemExit('Missing package version in Cargo.toml')
+version = match[1]
+name = f"SOCD-Desk-{version}-{'signed' if signed else 'unsigned'}-Windows-x64.zip"
 with ZipFile(out / name, 'w') as archive:
     for item in ('socd-desk.exe', 'README-RU.md', 'README-EN.md', 'LICENSE.txt', 'CHANGELOG.md'):
         info = ZipInfo(item)

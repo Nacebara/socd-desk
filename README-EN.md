@@ -1,4 +1,4 @@
-# SOCD Desk 0.5.0 for Windows x64
+# SOCD Desk 1.0.0-rc.1 for Windows x64
 Extract the portable ZIP and open socd-desk.exe. Select Everywhere in the first-run wizard. Last pressed on A/D and W/S gives conventional Snap Tap. Hold A, press D and release D: A becomes active again. Neutral cancels both held directions. The Home power button or Ctrl+Alt+F10 toggles processing. Existing installations retain their saved shortcut and settings. The tray menu includes Exit.
 
 Home visualizes a projection of observed keys. Check validates the events delivered to its Windows window. Applications using other input paths may see different results. Keyboard hooks and SendInput may trigger antivirus or anti-cheat software. Some games prohibit this feature. Use it at your own risk and check server rules. A protected or elevated window may need explicit elevation through UAC. The application does not check for updates. Open Releases from About to check manually.

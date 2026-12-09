@@ -36,11 +36,21 @@ jobs:
           Copy-Item target/x86_64-pc-windows-msvc/release/socd-desk.exe .
           if ((Get-AuthenticodeSignature socd-desk.exe).Status -ne 'Valid') { throw 'Signature verification failed' }
           python tools/package.py --signed
+          exit $LASTEXITCODE
       - uses: actions/attest-build-provenance@v3
+        id: provenance
+        continue-on-error: ${{ github.event.repository.private }}
         with:
           subject-path: |
             socd-desk.exe
             delivery/*.zip
+      - name: Record attestation outcome
+        shell: pwsh
+        env:
+          ATTESTATION_OUTCOME: ${{ steps.provenance.outcome }}
+          ATTESTATION_URL: ${{ steps.provenance.outputs.attestation-url }}
+        run: |
+          "outcome=$env:ATTESTATION_OUTCOME", "url=$env:ATTESTATION_URL" | Set-Content delivery/attestation.txt
       - uses: actions/upload-artifact@v4
         with:
           name: SOCD-Desk-signed

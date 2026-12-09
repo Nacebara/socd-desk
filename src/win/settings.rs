@@ -58,28 +58,38 @@ pub fn load(path: &Path) -> Loaded {
 }
 
 pub fn save(path: &Path, config: &Config) -> io::Result<()> {
-    let temp = path.with_extension("tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&temp)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = path.with_extension(format!("{}-{stamp}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let written = (|| {
         f.write_all(&config.encode())?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    drop(f);
+    let result = written.and_then(|()| {
+        let ok = unsafe {
+            MoveFileExW(
+                path_units(&temp).as_ptr(),
+                path_units(path).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
     }
-    let ok = unsafe {
-        MoveFileExW(
-            path_units(&temp).as_ptr(),
-            path_units(path).as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    result
 }
 
 pub unsafe fn app_data() -> Option<PathBuf> {
@@ -169,4 +179,48 @@ pub unsafe fn choose_app(h: HWND) -> Option<String> {
     }
     let len = buffer.iter().position(|v| *v == 0)?;
     String::from_utf16(&buffer[..len]).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn failed_replacement_preserves_settings_and_cleans_up() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("socd-settings-{}-{stamp}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(folder.clone());
+        let path = folder.join("settings.ini");
+        let prior = Config::default();
+        let next = Config {
+            enabled: false,
+            ..Config::default()
+        };
+        save(&path, &prior).unwrap();
+
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(save(&path, &next).is_err());
+        drop(locked);
+
+        assert_eq!(fs::read(&path).unwrap(), prior.encode());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        save(&path, &next).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), next.encode());
+    }
 }

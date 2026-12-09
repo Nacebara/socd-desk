@@ -27,6 +27,8 @@ pub fn initial(cfg: Config) -> Display {
         capture: None,
         hot_label: "Ctrl + Alt + F10".into(),
         selected_app: 0,
+        nav_indicator: None,
+        pointer: None,
     }
 }
 pub fn run(dir: &std::path::Path) -> i32 {

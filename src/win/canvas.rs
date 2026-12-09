@@ -1,7 +1,9 @@
 //! The same 96-DPI display list feeds native window painting and PNG export.
 //! GDI+ owns its paths, brushes and fonts. Nothing here runs on an input thread.
 use std::{ffi::c_void, os::windows::ffi::OsStrExt, path::Path, ptr::null_mut};
-use windows_sys::Win32::Graphics::Gdi::HBITMAP;
+use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::HBITMAP};
+pub const WIDTH: i32 = 760;
+pub const HEIGHT: i32 = 580;
 type Obj = *mut c_void;
 #[repr(C)]
 struct Startup {
@@ -10,7 +12,7 @@ struct Startup {
     no_thread: i32,
     no_codecs: i32,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Rect {
     pub x: f32,
@@ -64,6 +66,7 @@ extern "system" {
     fn GdipGraphicsClear(g: Obj, color: u32) -> i32;
     fn GdipSetPageUnit(g: Obj, unit: i32) -> i32;
     fn GdipScaleWorldTransform(g: Obj, x: f32, y: f32, order: i32) -> i32;
+    fn GdipTranslateWorldTransform(g: Obj, x: f32, y: f32, order: i32) -> i32;
     fn GdipSetSmoothingMode(g: Obj, m: i32) -> i32;
     fn GdipSetTextRenderingHint(g: Obj, m: i32) -> i32;
     fn GdipCreateSolidFill(argb: u32, b: *mut Obj) -> i32;
@@ -107,6 +110,8 @@ extern "system" {
     ) -> i32;
     fn GdipSaveImageToFile(img: Obj, path: *const u16, encoder: *const u8, params: Obj) -> i32;
     fn GdipCreateHBITMAPFromBitmap(img: Obj, h: *mut HBITMAP, bg: u32) -> i32;
+    #[cfg(test)]
+    fn GdipBitmapGetPixel(img: Obj, x: i32, y: i32, pixel: *mut u32) -> i32;
 }
 pub const BG: u32 = 0xff0e0f12;
 pub const PANEL: u32 = 0xff16181d;
@@ -117,12 +122,27 @@ pub const SECOND: u32 = 0xffa7a59d;
 pub const ORANGE: u32 = 0xfff78b35;
 pub const END: u32 = 0xffffb866;
 pub const INK: u32 = 0xff1a0f05;
-#[derive(Clone)]
+pub const POWER_FILL: u32 = 0xff2a211c;
+#[derive(Clone, PartialEq)]
 pub enum Mark {
     Box(Rect, f32, u32, u32, bool),
     Text(Rect, String, f32, u32, bool, bool),
     Power(Rect, u32),
     Stroke(Rect, u32),
+}
+impl Mark {
+    pub fn pixel_bounds(&self, scale: f32) -> RECT {
+        let r = match self {
+            Self::Box(r, ..) | Self::Text(r, ..) | Self::Power(r, ..) | Self::Stroke(r, ..) => r,
+        };
+        // Include antialiasing, the stroke radius and ClearType overhang.
+        RECT {
+            left: ((r.x - 4.) * scale).floor() as i32,
+            top: ((r.y - 4.) * scale).floor() as i32,
+            right: ((r.x + r.w + 4.) * scale).ceil() as i32,
+            bottom: ((r.y + r.h + 4.) * scale).ceil() as i32,
+        }
+    }
 }
 pub struct Session(usize);
 impl Session {
@@ -171,17 +191,24 @@ impl Bitmap {
     }
 }
 pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
+    rasterize(marks, scale, high, None)
+}
+
+pub fn bitmap_region(marks: &[Mark], scale: f32, high: bool, area: RECT) -> Option<Bitmap> {
+    rasterize(marks, scale, high, Some(area))
+}
+
+fn rasterize(marks: &[Mark], scale: f32, high: bool, area: Option<RECT>) -> Option<Bitmap> {
+    let (width, height) = area.map_or(
+        (
+            (WIDTH as f32 * scale).round() as i32,
+            (HEIGHT as f32 * scale).round() as i32,
+        ),
+        |r| (r.right - r.left, r.bottom - r.top),
+    );
     unsafe {
         let mut img = null_mut();
-        if GdipCreateBitmapFromScan0(
-            (760. * scale).round() as i32,
-            (580. * scale).round() as i32,
-            0,
-            0x26200a,
-            std::ptr::null(),
-            &mut img,
-        ) != 0
-        {
+        if GdipCreateBitmapFromScan0(width, height, 0, 0x26200a, std::ptr::null(), &mut img) != 0 {
             return None;
         }
         let img = Bitmap(img);
@@ -191,6 +218,13 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
         }
         GdipSetPageUnit(g, 2);
         GdipScaleWorldTransform(g, scale, scale, 0);
+        if let Some(r) = area {
+            // Append a device-pixel translation after the scene's DPI transform.
+            if GdipTranslateWorldTransform(g, -(r.left as f32), -(r.top as f32), 1) != 0 {
+                GdipDeleteGraphics(g);
+                return None;
+            }
+        }
         GdipSetSmoothingMode(g, 4);
         GdipSetTextRenderingHint(g, 5);
         let color = |c| {
@@ -199,7 +233,7 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
             } else {
                 use windows_sys::Win32::Graphics::Gdi::*;
                 let index = match c {
-                    BG | PANEL | RAISED | 0xff2a2e38 | 0xff090a0d => COLOR_WINDOW,
+                    BG | PANEL | RAISED | POWER_FILL | 0xff2a2e38 | 0xff090a0d => COLOR_WINDOW,
                     ORANGE | END => COLOR_HIGHLIGHT,
                     INK => COLOR_HIGHLIGHTTEXT,
                     _ => COLOR_WINDOWTEXT,
@@ -218,7 +252,14 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
             }
         }
         for m in marks {
+            if area.is_some_and(|r| {
+                let b = m.pixel_bounds(scale);
+                b.left >= r.right || b.right <= r.left || b.top >= r.bottom || b.bottom <= r.top
+            }) {
+                continue;
+            }
             match m {
+                Mark::Box(_, _, 0, 0, _) | Mark::Stroke(_, 0) => {}
                 Mark::Box(r, radius, fill, edge, dash) => {
                     let mut p = null_mut();
                     GdipCreatePath(0, &mut p);
@@ -243,7 +284,7 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
                         GdipFillPath(g, b, p);
                         GdipDeleteBrush(b);
                     }
-                    if *edge != 0 {
+                    if *edge != 0 && (!high || edge >> 24 == 0xff) {
                         let mut pen = null_mut();
                         GdipCreatePen1(
                             color(*edge),
@@ -312,5 +353,44 @@ pub fn bitmap(marks: &[Mark], scale: f32, high: bool) -> Option<Bitmap> {
         }
         GdipDeleteGraphics(g);
         Some(img)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cropped_raster_preserves_the_full_frame_pixels() {
+        let _session = Session::start().expect("GDI+");
+        let marks = [
+            Mark::Box(rect(17, 15, 110, 75), 9., PANEL, LINE, false),
+            Mark::Box(rect(28, 24, 49, 37), 9., ORANGE, LINE, false),
+            Mark::Text(rect(29, 24, 47, 36), "W".into(), 17., INK, true, true),
+        ];
+        let area = RECT {
+            left: 31,
+            top: 24,
+            right: 132,
+            bottom: 115,
+        };
+        for scale in [1., 1.25, 2.] {
+            let full = bitmap(&marks, scale, false).unwrap();
+            let patch = bitmap_region(&marks, scale, false, area).unwrap();
+            for y in (area.top + 3..area.bottom - 3).step_by(2) {
+                for x in (area.left + 3..area.right - 3).step_by(2) {
+                    let mut expected = 0;
+                    let mut actual = 0;
+                    unsafe {
+                        assert_eq!(GdipBitmapGetPixel(full.0, x, y, &mut expected), 0);
+                        assert_eq!(
+                            GdipBitmapGetPixel(patch.0, x - area.left, y - area.top, &mut actual),
+                            0
+                        );
+                    }
+                    assert_eq!(actual, expected, "pixel ({x}, {y}) at scale {scale}");
+                }
+            }
+        }
     }
 }

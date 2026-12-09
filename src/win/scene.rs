@@ -10,6 +10,12 @@ pub enum View {
     About,
     Hotkey,
 }
+impl View {
+    pub fn indicator(self) -> Option<(f32, f32)> {
+        let (_, x, width, _) = TABS.iter().find(|(_, _, _, view)| *view == self)?;
+        Some((*x as f32 + 14., *width as f32 - 28.))
+    }
+}
 pub const HOME: i32 = 10;
 pub const TEST: i32 = 11;
 pub const SETTINGS: i32 = 12;
@@ -42,6 +48,11 @@ pub const BEGIN: i32 = 70;
 pub const ORDER: i32 = 71;
 pub const NEXT: i32 = 72;
 pub const REMAP: i32 = 80;
+const TABS: [(i32, i32, i32, View); 3] = [
+    (HOME, 26, 92, View::Home),
+    (TEST, 121, 102, View::Check),
+    (SETTINGS, 226, 118, View::Settings),
+];
 #[derive(Clone)]
 pub struct Display {
     pub view: View,
@@ -65,6 +76,8 @@ pub struct Display {
     pub capture: Option<usize>,
     pub hot_label: String,
     pub selected_app: usize,
+    pub nav_indicator: Option<(f32, f32)>,
+    pub pointer: Option<(i32, bool)>,
 }
 #[derive(Clone)]
 pub struct Hit {
@@ -214,30 +227,36 @@ impl Display {
         s.box_((0, 39, 760, 1), 0., LINE, 0);
         if matches!(self.view, View::Home | View::Check | View::Settings) {
             s.box_((21, 53, 328, 43), 11., PANEL, LINE);
-            for (id, x, w, v, label) in [
-                (HOME, 26, 92, View::Home, t("Главная", "Home")),
-                (TEST, 121, 102, View::Check, t("Проверка", "Test")),
-                (
-                    SETTINGS,
-                    226,
-                    118,
-                    View::Settings,
-                    t("Настройки", "Settings"),
-                ),
-            ] {
+            for ((id, x, w, v), label) in TABS.into_iter().zip([
+                t("Главная", "Home"),
+                t("Проверка", "Test"),
+                t("Настройки", "Settings"),
+            ]) {
                 let a = (x, 58, w, 33);
-                if self.view == v {
-                    s.box_(a, 8., ORANGE, 0);
-                }
+                s.box_(a, 8., if self.view == v { RAISED } else { 0 }, 0);
                 s.txt(
                     a,
                     label,
                     15.,
-                    if self.view == v { INK } else { SECOND },
+                    if self.view == v { TEXT } else { SECOND },
                     self.view == v,
                     true,
                 );
                 s.hit(id, a, label)
+            }
+            if let Some((x, w)) = self.nav_indicator.or_else(|| self.view.indicator()) {
+                s.marks.push(Mark::Box(
+                    Rect {
+                        x,
+                        y: 87.,
+                        w,
+                        h: 2.,
+                    },
+                    1.,
+                    ORANGE,
+                    0,
+                    false,
+                ));
             }
         }
         match self.view {
@@ -248,6 +267,19 @@ impl Display {
         }
         if !self.notice.is_empty() && self.view != View::Home {
             s.txt((22, 548, 413, 27), &self.notice, 12., TEXT, false, false)
+        }
+        if let Some((id, pressed)) = self.pointer {
+            if let Some(hit) = s.hits.iter().find(|h| h.id == id) {
+                let area = Rect {
+                    x: hit.r.x + 1.,
+                    y: hit.r.y + 1.,
+                    w: hit.r.w - 2.,
+                    h: hit.r.h - 2.,
+                };
+                let stroke = if pressed { 0xccf78b35 } else { 0x66ffffff };
+                let radius = if id == POWER { 45. } else { 8. };
+                s.marks.push(Mark::Box(area, radius, 0, stroke, false));
+            }
         }
         if let Some(h) = s.hits.iter().find(|h| h.id == self.focus) {
             let mut a = h.r;
@@ -287,25 +319,15 @@ impl Display {
             if confirmed { 0 } else { SECOND },
         );
         let on = self.cfg.enabled;
-        if on {
-            for (rad, alpha) in [(59, 0x0b), (54, 0x18), (49, 0x40)] {
-                s.box_(
-                    (156 - rad, 231 - rad, rad * 2, rad * 2),
-                    rad as f32,
-                    ((alpha as u32) << 24) | 0x00f78b35,
-                    0,
-                )
-            }
-        }
         s.box_(
             (110, 185, 92, 92),
             46.,
-            if on { ORANGE } else { RAISED },
-            LINE,
+            if on { POWER_FILL } else { RAISED },
+            if on { ORANGE } else { LINE },
         );
         s.marks.push(Mark::Power(
             rect(143, 216, 26, 29),
-            if on { INK } else { TEXT },
+            if on { ORANGE } else { TEXT },
         ));
         s.hit(
             POWER,
@@ -389,9 +411,12 @@ impl Display {
             let suppressed = self.down & bit != 0 && !active;
             let a = (x, y, 56, 56);
             s.box_((x, y + 3, 56, 56), 12., 0xff090a0d, 0);
-            if active {
-                s.box_((x - 3, y - 3, 62, 62), 14., 0x38f78b35, 0)
-            }
+            s.box_(
+                (x - 3, y - 3, 62, 62),
+                14.,
+                if active { 0x24f78b35 } else { 0 },
+                0,
+            );
             s.marks.push(Mark::Box(
                 r(a),
                 12.,
@@ -413,10 +438,10 @@ impl Display {
                 true,
                 true,
             );
-            if suppressed {
-                s.marks
-                    .push(Mark::Stroke(rect(x + 19, y + 28, 18, 0), SECOND))
-            }
+            s.marks.push(Mark::Stroke(
+                rect(x + 19, y + 28, 18, 0),
+                if suppressed { SECOND } else { 0 },
+            ));
             s.hit(
                 REMAP + i as i32,
                 a,
