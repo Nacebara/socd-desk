@@ -4,10 +4,11 @@ use super::{
     message, module, preview, renders,
     scene::*,
     settings::*,
+    tray::{Event as TrayEvent, Tray},
     wide, Handle,
 };
 use crate::{
-    config::{permitted_scan, Config},
+    config::{permitted_scan, Config, Scope},
     engine::Mode,
     probe::{Exercise, Received, ResultState},
     runtime::{Bindings, Edge},
@@ -22,9 +23,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Globalization::GetUserDefaultUILanguage,
     Graphics::Gdi::*,
     System::{Diagnostics::Debug::MessageBeep, Threading::*},
-    UI::{Controls::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+    UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 const CLASS: &str = "SOCDDesk.Main.4";
 const TRAY: u32 = WM_APP + 20;
@@ -41,10 +43,17 @@ struct NavMotion {
     start: Instant,
 }
 
+struct SettingsDraft {
+    original: Config,
+    edited: Config,
+}
+
 struct Ui {
     h: HWND,
     d: Display,
     saved: Config,
+    settings_draft: Option<SettingsDraft>,
+    startup_edit: Option<bool>,
     path: PathBuf,
     unwritable: bool,
     worker: Option<Worker>,
@@ -55,7 +64,7 @@ struct Ui {
     pointer_window: HWND,
     hot_id: i32,
     hot_ok: bool,
-    tray: bool,
+    tray: Tray,
     taskbar: u32,
     first: bool,
     from: View,
@@ -86,33 +95,29 @@ impl Ui {
     fn note(&mut self, ru: &str, en: &str) {
         self.d.notice = self.d.tr(ru, en).into()
     }
-    unsafe fn notify(&mut self, op: u32) {
-        let mut data = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.h,
-            uID: 1,
-            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage: TRAY,
-            hIcon: LoadIconW(
-                module(),
-                if self.d.status == Status::Active {
-                    101usize
-                } else {
-                    102
-                } as *const u16,
-            ),
-            ..Default::default()
+
+    unsafe fn refresh_startup(&mut self) {
+        let state = startup_state();
+        let edit = if self.d.view == View::Settings {
+            self.startup_edit
+        } else {
+            None
         };
-        let tip = format!("SOCD Desk · {}", self.d.status_line());
-        for (d, c) in data.szTip.iter_mut().take(127).zip(tip.encode_utf16()) {
-            *d = c;
+        self.d.startup = edit.unwrap_or(state == Startup::Current);
+        if edit.is_none() && state == Startup::Other && self.d.notice.is_empty() {
+            self.note(
+                "Автозапуск указывает на другой EXE",
+                "Startup points to a different executable",
+            );
         }
-        let ok = Shell_NotifyIconW(op, &data) != 0;
-        if op == NIM_ADD {
-            self.tray = ok;
-            if !ok {
-                ShowWindow(self.h, SW_SHOW);
-            }
+    }
+    fn tray_tip(&self) -> String {
+        format!("SOCD Desk · {}", self.d.status_line())
+    }
+    unsafe fn add_tray(&mut self) {
+        let tip = self.tray_tip();
+        if !self.tray.add(self.h, TRAY, self.d.status, &tip) {
+            ShowWindow(self.h, SW_SHOW);
         }
     }
     unsafe fn configure(&mut self) {
@@ -163,6 +168,8 @@ impl Ui {
             .collect()
     }
     unsafe fn redraw(&mut self) {
+        self.d.settings_dirty = self.d.view == View::Settings
+            && (self.d.cfg != self.saved || self.startup_edit.is_some());
         if self.exercise.result != ResultState::Running {
             self.stop_check_timer();
         }
@@ -215,6 +222,15 @@ impl Ui {
         desktop::draw(self.h, &self.d, &mut self.controls);
     }
     unsafe fn visit(&mut self, v: View) {
+        if self.d.view == v {
+            return;
+        }
+        if self.d.view == View::Settings {
+            self.settings_draft = (self.d.cfg != self.saved).then(|| SettingsDraft {
+                original: self.saved.clone(),
+                edited: self.d.cfg.clone(),
+            });
+        }
         let last = self.d.nav_indicator.or_else(|| self.d.view.indicator());
         self.finish_nav();
         self.d.pointer = None;
@@ -236,11 +252,20 @@ impl Ui {
         }
         self.exercise = Exercise::default();
         self.d.view = v;
-        self.d.cfg = self.saved.clone();
-        self.d.restricted = !self.saved.apps.is_empty();
-        self.d.startup = startup_configured();
+        self.d.cfg = if v == View::Settings {
+            self.settings_draft.take().map_or_else(
+                || self.saved.clone(),
+                |draft| {
+                    self.saved
+                        .with_settings_edits(&draft.original, &draft.edited)
+                },
+            )
+        } else {
+            self.saved.clone()
+        };
         self.d.capture = None;
         self.d.notice.clear();
+        self.refresh_startup();
         self.d.selected_app = 0;
         self.configure();
     }
@@ -360,6 +385,7 @@ impl Ui {
         };
         if let Some(p) = picked {
             let mut cfg = self.d.cfg.clone();
+            cfg.scope = Scope::Selected;
             let selected = cfg.apps.iter().position(|e| e.eq_ignore_ascii_case(&p));
             let selected = selected.unwrap_or_else(|| {
                 cfg.apps.push(p);
@@ -372,28 +398,21 @@ impl Ui {
             } else {
                 self.d.cfg = cfg;
             }
-            self.d.restricted = true;
             self.d.selected_app = selected;
         }
     }
     unsafe fn save_settings(&mut self) {
-        let mut c = self.d.cfg.clone();
-        if self.d.restricted && c.apps.is_empty() {
-            self.note("Сначала добавьте приложение", "Add an application first");
-            return;
-        }
-        if !self.d.restricted {
-            c.apps.clear();
-        }
-        let auto = self.d.startup;
-        if self.persist(c) {
-            let exe = std::env::current_exe().unwrap_or_default();
-            if set_startup(auto, &exe.to_string_lossy()) {
+        if self.persist(self.d.cfg.clone()) {
+            let startup_ok = self.startup_edit.take().is_none_or(|desired| {
+                let current = startup_state() == Startup::Current;
+                desired == current || set_startup(desired)
+            });
+            if startup_ok {
                 self.note("Настройки сохранены", "Settings saved")
             } else {
-                self.d.startup = startup_configured();
                 self.note("Не удалось изменить автозапуск", "Could not change startup");
             }
+            self.refresh_startup();
         }
     }
     unsafe fn action(&mut self, id: i32) {
@@ -412,26 +431,24 @@ impl Ui {
             }
             AUTO => {
                 if self.d.view == View::Home {
-                    let exe = std::env::current_exe().unwrap_or_default();
-                    if !set_startup(!self.d.startup, &exe.to_string_lossy()) {
+                    if set_startup(startup_state() != Startup::Current) {
+                        self.d.notice.clear();
+                    } else {
                         self.note("Не удалось изменить автозапуск", "Could not change startup")
                     }
-                    self.d.startup = startup_configured()
+                    self.refresh_startup();
                 } else {
-                    self.d.startup = !self.d.startup
+                    self.d.startup = !self.d.startup;
+                    let current = startup_state() == Startup::Current;
+                    self.startup_edit = (self.d.startup != current).then_some(self.d.startup);
                 }
             }
             SOUND => self.d.cfg.beep = !self.d.cfg.beep,
             STRICT_MODE => self.d.cfg.strict_keyboard = !self.d.cfg.strict_keyboard,
             DIAG => self.d.cfg.diagnostics = !self.d.cfg.diagnostics,
             RU | EN => self.d.cfg.english = id == EN,
-            GLOBAL => {
-                self.d.restricted = false;
-                if self.first {
-                    self.d.cfg.apps.clear();
-                }
-            }
-            LIMITED => self.d.restricted = true,
+            GLOBAL => self.d.cfg.scope = Scope::Everywhere,
+            LIMITED => self.d.cfg.scope = Scope::Selected,
             ADD | RUNNING => self.choose_path(id),
             APPLIST => {
                 if self.d.view == View::Home {
@@ -452,6 +469,12 @@ impl Ui {
                     self.d.capture = None;
                     self.d.view = self.from;
                     self.configure();
+                } else if self.d.view == View::Settings {
+                    self.d.cfg = self.saved.clone();
+                    self.startup_edit = None;
+                    self.d.selected_app = 0;
+                    self.d.notice.clear();
+                    self.refresh_startup();
                 } else {
                     self.visit(View::Settings);
                 }
@@ -484,7 +507,9 @@ impl Ui {
                 }
             }
             RELEASES => {
-                desktop::open(self.h, "https://github.com/Nacebara/socd-desk/releases");
+                if let Some(url) = RELEASE_URL {
+                    desktop::open(self.h, url);
+                }
             }
             COPY => {
                 let msg = format!(
@@ -568,7 +593,7 @@ impl Ui {
         self.finish_nav();
         self.d.pointer = None;
         self.pointer_window = null_mut();
-        if !self.tray {
+        if !self.tray.present() {
             if close {
                 self.exit();
             } else {
@@ -583,29 +608,13 @@ impl Ui {
         self.stop_check_timer();
         ShowWindow(self.h, SW_HIDE);
         self.preview(false);
-        if !close {
-            return;
-        }
         let marker = self.path.with_file_name("tray-hint");
         if !marker.exists() {
-            let mut n = NOTIFYICONDATAW {
-                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: self.h,
-                uID: 1,
-                uFlags: NIF_INFO,
-                ..Default::default()
-            };
-            for (a, b) in n.szInfo.iter_mut().zip(
-                self.d
-                    .tr(
-                        "SOCD Desk в трее. Нажмите значок, чтобы открыть окно.",
-                        "SOCD Desk is in the tray. Click the icon to open it.",
-                    )
-                    .encode_utf16(),
-            ) {
-                *a = b
-            }
-            if Shell_NotifyIconW(NIM_MODIFY, &n) != 0 {
+            let hint = self.d.tr(
+                "SOCD Desk в трее. Нажмите значок, чтобы открыть окно.",
+                "SOCD Desk is in the tray. Click the icon to open it.",
+            );
+            if self.tray.hint(self.h, hint) {
                 let _ = std::fs::write(marker, b"1");
             }
         }
@@ -626,7 +635,7 @@ impl Ui {
         self.stop_check_timer();
         self.preview(false);
         let clean = self.worker.take().is_none_or(|mut w| w.stop());
-        self.notify(NIM_DELETE);
+        self.tray.delete(self.h);
         if self.hot_ok {
             UnregisterHotKey(self.h, self.hot_id);
         }
@@ -691,11 +700,18 @@ impl Ui {
                         }
                     }
                     if m != 0 {
-                        self.d.cfg.hotkey = (m << 8) | vk;
+                        let hotkey = (m << 8) | vk;
+                        self.d.cfg.hotkey = hotkey;
+                        if hotkey == self.saved.hotkey && !self.hot_ok {
+                            self.hot_ok = bind(self.h, self.hot_id, hotkey);
+                            if self.hot_ok {
+                                self.d.notice.clear();
+                            }
+                        }
                         if self.from == View::Settings {
                             self.d.view = self.from;
                             self.configure()
-                        } else if self.persist(self.d.cfg.clone()) {
+                        } else if hotkey == self.saved.hotkey || self.persist(self.d.cfg.clone()) {
                             self.visit(View::Home)
                         }
                     }
@@ -817,7 +833,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
     }
     ui(|u| {
         if msg != 0 && u.taskbar == msg {
-            u.notify(NIM_ADD);
+            u.add_tray();
             return 1;
         }
         match msg {
@@ -848,9 +864,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                     u.exercise.interrupt();
                 }
                 u.redraw();
-                if u.tray {
-                    u.notify(NIM_MODIFY)
-                }
+                u.tray.modify(h, TRAY, u.d.status, &u.tray_tip());
             }
             preview::CHANGED => {
                 let (p, o) = preview::value();
@@ -863,6 +877,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             SHOW => u.visible(),
             UPDATE | WM_INPUTLANGCHANGE => u.redraw(),
             WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_DISPLAYCHANGE => {
+                desktop::frame_style(h);
                 if !desktop::animations() {
                     u.finish_nav();
                 }
@@ -883,7 +898,7 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
             WM_HOTKEY if w == u.hot_id as usize => u.toggle(),
             WM_CLOSE => u.hide(true),
             WM_ENDSESSION if w != 0 => u.exit(),
-            WM_SIZE if w == SIZE_MINIMIZED as usize && u.tray => u.hide(false),
+            WM_SIZE if w == SIZE_MINIMIZED as usize && u.tray.present() => u.hide(false),
             WM_TIMER if w == CHECK_TIMER => {
                 if u.check_deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
@@ -894,22 +909,11 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                 }
             }
             WM_TIMER if w == NAV_TIMER => u.step_nav(),
-            TRAY => match l as u32 {
-                WM_LBUTTONUP => u.visible(),
-                WM_RBUTTONUP | WM_CONTEXTMENU => {
+            TRAY => match u.tray.event(h, l) {
+                Some(TrayEvent::Open) => u.visible(),
+                Some(TrayEvent::Menu(point)) => {
                     SetForegroundWindow(h);
-                    let names = vec![
-                        u.d.tr("Открыть", "Open").into(),
-                        if u.saved.enabled {
-                            u.d.tr("Выключить", "Turn off")
-                        } else {
-                            u.d.tr("Включить", "Turn on")
-                        }
-                        .into(),
-                        u.d.tr("Настройки", "Settings").into(),
-                        u.d.tr("Выход", "Exit").into(),
-                    ];
-                    match desktop::choose(h, &names) {
+                    match desktop::popup(h, &u.d.tray_labels(), point) {
                         Some(0) => u.visible(),
                         Some(1) => u.toggle(),
                         Some(2) => {
@@ -920,11 +924,11 @@ unsafe extern "system" fn dialog(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> isi
                             }
                         }
                         Some(3) => u.exit(),
-                        _ => {}
+                        _ => u.tray.restore_focus(h),
                     }
                     PostMessageW(h, WM_NULL, 0, 0);
                 }
-                _ => {}
+                None => {}
             },
             WM_COMMAND => {
                 let id = (w & 65535) as i32;
@@ -998,26 +1002,30 @@ pub fn run(tray_only: bool) -> i32 {
         let first = path
             .as_ref()
             .is_some_and(|p| matches!(p.try_exists(), Ok(false)));
-        let (cfg, notice, unwritable) = match path.as_deref().map(load).unwrap_or(Loaded::Blocked) {
-            Loaded::Good(c) => (c, "", false),
-            Loaded::Recovered => (
-                Config {
-                    enabled: false,
-                    ..Default::default()
-                },
-                "Сохранена копия повреждённых настроек / Backup created",
-                false,
-            ),
-            Loaded::Blocked => (
-                Config {
-                    enabled: false,
-                    ..Default::default()
-                },
-                "Настройки недоступны / Settings unavailable",
-                true,
-            ),
-        };
+        let (mut cfg, notice, unwritable) =
+            match path.as_deref().map(load).unwrap_or(Loaded::Blocked) {
+                Loaded::Good(c) => (c, "", false),
+                Loaded::Recovered => (
+                    Config {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                    "Сохранена копия повреждённых настроек / Backup created",
+                    false,
+                ),
+                Loaded::Blocked => (
+                    Config {
+                        enabled: false,
+                        ..Default::default()
+                    },
+                    "Настройки недоступны / Settings unavailable",
+                    true,
+                ),
+            };
         let first = first && !unwritable;
+        if first {
+            cfg.english = GetUserDefaultUILanguage() & 0x03ff != 0x19;
+        }
         let class = WNDCLASSW {
             lpfnWndProc: Some(DefDlgProcW),
             cbWndExtra: DLGWINDOWEXTRA as i32,
@@ -1032,8 +1040,6 @@ pub fn run(tray_only: bool) -> i32 {
         }
         let mut d = renders::initial(cfg.clone());
         d.notice = notice.into();
-        d.restricted = !cfg.apps.is_empty();
-        d.startup = startup_configured();
         if first {
             d.view = View::Welcome
         }
@@ -1041,6 +1047,8 @@ pub fn run(tray_only: bool) -> i32 {
             h: null_mut(),
             d,
             saved: cfg,
+            settings_draft: None,
+            startup_edit: None,
             path: path.unwrap_or_default(),
             unwritable,
             worker: None,
@@ -1051,7 +1059,7 @@ pub fn run(tray_only: bool) -> i32 {
             pointer_window: null_mut(),
             hot_id: 1,
             hot_ok: false,
-            tray: false,
+            tray: Tray::default(),
             taskbar: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             first,
             from: View::Home,
@@ -1077,7 +1085,9 @@ pub fn run(tray_only: bool) -> i32 {
             (GetWindowLongPtrW(h, GWL_STYLE) as u32 & !WS_CAPTION) as isize,
         );
         desktop::fit(h, desktop::dpi(h), None, true);
+        desktop::frame_style(h);
         ui(|u| {
+            u.refresh_startup();
             u.hot_ok = bind(h, 1, u.saved.hotkey);
             if !u.hot_ok {
                 u.note("Горячая клавиша недоступна", "Shortcut unavailable");
@@ -1085,8 +1095,8 @@ pub fn run(tray_only: bool) -> i32 {
             if !first {
                 u.worker = Worker::start(&u.saved, h, false);
             }
-            u.notify(NIM_ADD);
-            if first || !tray_only || !u.tray || !u.d.notice.is_empty() {
+            u.add_tray();
+            if first || !tray_only || !u.tray.present() || !u.d.notice.is_empty() {
                 u.visible();
             }
         });

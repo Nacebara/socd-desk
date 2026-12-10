@@ -2,6 +2,23 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=SOCD_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=SOCD_RELEASE_URL");
+    if let Ok(url) = env::var("SOCD_RELEASE_URL") {
+        let url = url.trim();
+        if !url.is_empty() {
+            let authority = url
+                .strip_prefix("https://")
+                .and_then(|tail| tail.split(['/', '?', '#']).next());
+            assert!(
+                authority.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+                    && !url
+                        .chars()
+                        .any(|c| c.is_whitespace() || c.is_control() || c == '\\'),
+                "SOCD_RELEASE_URL must be an HTTPS URL"
+            );
+            println!("cargo:rustc-env=SOCD_EFFECTIVE_RELEASE_URL={url}");
+        }
+    }
     let revision = env::var("SOCD_BUILD_SHA")
         .ok()
         .or_else(|| {

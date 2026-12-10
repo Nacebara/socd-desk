@@ -151,6 +151,7 @@ fn trace(events: &[Event]) -> String {
         .join(" ")
 }
 
+#[derive(Clone)]
 struct Step {
     edge: Edge,
     expected: Vec<(Edge, Origin)>,
@@ -293,7 +294,10 @@ unsafe fn run_inner(path: &Path, benchmark: bool) -> std::io::Result<i32> {
 }
 
 unsafe fn cases(h: HWND, out: &mut BufWriter<File>, benchmark: bool) -> std::io::Result<i32> {
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        scope: crate::config::Scope::Everywhere,
+        ..Config::default()
+    };
     if !wait(h, Duration::from_millis(250), || GetForegroundWindow() == h)
         || input::current_down(cfg.bindings, h) != 0
     {
@@ -356,8 +360,10 @@ unsafe fn cases(h: HWND, out: &mut BufWriter<File>, benchmark: bool) -> std::io:
     for n in 0..trials {
         check!("both_pairs", n, &dual, true);
     }
+    let [hold, press, release, finish] = sequence(a, d, Mode::Last);
+    let repeated_while_held = [hold, press.clone(), release.clone(), press, release, finish];
     for n in 0..trials {
-        check!("rapid", n, &sequence(a, d, Mode::Last), true);
+        check!("repeat_held", n, &repeated_while_held, true);
     }
 
     let partial = sequence(a, d, Mode::Last);

@@ -8,6 +8,8 @@ permissions:
   contents: read
 jobs:
   build:
+    env:
+      SOCD_RELEASE_URL: ${{ vars.SOCD_RELEASE_URL }}
     permissions:
       contents: read
       id-token: write

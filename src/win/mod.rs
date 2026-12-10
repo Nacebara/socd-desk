@@ -8,6 +8,7 @@ mod renders;
 mod scene;
 
 mod settings;
+mod tray;
 mod ui;
 
 use std::ptr::{null, null_mut};
@@ -123,7 +124,7 @@ pub fn run() -> i32 {
             .and_then(|p| p.to_str()?.parse().ok())
             .map_or(2, ui::after_parent),
         Some(arg) if arg == "--remove-startup" && args.next().is_none() => {
-            i32::from(!unsafe { settings::set_startup(false, "") })
+            i32::from(!unsafe { settings::set_startup(false) })
         }
         Some(arg) if arg == "--tray" && args.next().is_none() => ui::run(true),
         Some(arg) if arg == "--selftest" || arg == "--bench" => {

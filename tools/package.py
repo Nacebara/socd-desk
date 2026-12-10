@@ -22,4 +22,7 @@ with ZipFile(out / name, 'w') as archive:
         if signed and item.startswith('README-'):
             data = data.decode('utf-8').replace('Эта сборка без подписи Authenticode.', 'Эта сборка подписана Authenticode.').replace('This package is unsigned.', 'This executable is Authenticode-signed.').encode()
         archive.writestr(info, data)
-(out / 'SHA256SUMS.txt').write_text(''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n' for p in (out/name, Path('socd-desk.exe'))), encoding='ascii')
+(out / 'SHA256SUMS.txt').write_bytes(''.join(
+    f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n'
+    for p in (out / name, Path('socd-desk.exe'))
+).encode('ascii'))

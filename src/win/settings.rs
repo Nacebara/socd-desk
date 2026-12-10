@@ -11,6 +11,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     System::{Com::CoTaskMemFree, Registry::*},
     UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*},
@@ -128,30 +129,96 @@ pub unsafe fn bind(h: HWND, id: i32, hotkey: u16) -> bool {
     RegisterHotKey(h, id, modifiers, u32::from(hotkey as u8)) != 0
 }
 
-pub unsafe fn startup_configured() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Disabled,
+    Current,
+    Other,
+}
+
+fn startup_command() -> Option<Vec<u16>> {
+    let exe = std::env::current_exe().ok()?;
+    Some(
+        [u16::from(b'"')]
+            .into_iter()
+            .chain(exe.as_os_str().encode_wide())
+            .chain(wide("\" --tray"))
+            .collect(),
+    )
+}
+
+fn matches_startup_command(value: &[u16], expected: &[u16]) -> bool {
+    let Some(value) = value.strip_suffix(&[0]) else {
+        return false;
+    };
+    let Some(expected) = expected.strip_suffix(&[0]) else {
+        return false;
+    };
+    // Both buffers live through the call, and the lengths exclude their terminators.
+    unsafe {
+        CompareStringOrdinal(
+            value.as_ptr(),
+            value.len() as i32,
+            expected.as_ptr(),
+            expected.len() as i32,
+            1,
+        ) == CSTR_EQUAL
+    }
+}
+
+pub unsafe fn startup_state() -> Startup {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_VALUE);
     let mut bytes = 0;
-    RegGetValueW(
+    if RegGetValueW(
         HKEY_CURRENT_USER,
-        wide(RUN_KEY).as_ptr(),
-        wide(RUN_VALUE).as_ptr(),
+        key.as_ptr(),
+        name.as_ptr(),
         RRF_RT_REG_SZ,
         null_mut(),
         null_mut(),
         &mut bytes,
-    ) == ERROR_SUCCESS
+    ) != ERROR_SUCCESS
+    {
+        return Startup::Disabled;
+    }
+    let Some(command) = startup_command() else {
+        return Startup::Other;
+    };
+    if bytes == 0 || bytes % 2 != 0 || bytes > 65_536 {
+        return Startup::Other;
+    }
+    let mut value = vec![0u16; bytes as usize / 2];
+    if RegGetValueW(
+        HKEY_CURRENT_USER,
+        key.as_ptr(),
+        name.as_ptr(),
+        RRF_RT_REG_SZ,
+        null_mut(),
+        value.as_mut_ptr().cast(),
+        &mut bytes,
+    ) != ERROR_SUCCESS
+    {
+        return Startup::Other;
+    }
+    value.truncate(bytes as usize / 2);
+    if matches_startup_command(&value, &command) {
+        Startup::Current
+    } else {
+        Startup::Other
+    }
 }
 
-pub unsafe fn set_startup(on: bool, exe: &str) -> bool {
+pub unsafe fn set_startup(on: bool) -> bool {
     let name = wide(RUN_VALUE);
     let key = wide(RUN_KEY);
     if !on {
         let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
         return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
     }
-    if exe.is_empty() {
+    let Some(value) = startup_command() else {
         return false;
-    }
-    let value = wide(&format!("\"{exe}\" --tray"));
+    };
     RegSetKeyValueW(
         HKEY_CURRENT_USER,
         key.as_ptr(),
@@ -185,6 +252,18 @@ pub unsafe fn choose_app(h: HWND) -> Option<String> {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn startup_command_distinguishes_the_current_copy_and_stale_paths() {
+        let current = wide(r#""C:\Apps\SOCD Desk\socd-desk.exe" --tray"#);
+        let same = wide(r#""c:\apps\SOCD Desk\SOCd-Desk.exe" --tray"#);
+        let moved = wide(r#""D:\Portable\socd-desk.exe" --tray"#);
+        let missing_argument = wide(r#""C:\Apps\SOCD Desk\socd-desk.exe""#);
+        assert!(matches_startup_command(&same, &current));
+        assert!(!matches_startup_command(&moved, &current));
+        assert!(!matches_startup_command(&missing_argument, &current));
+        assert!(!matches_startup_command(&same[..same.len() - 1], &current));
+    }
 
     #[test]
     fn failed_replacement_preserves_settings_and_cleans_up() {

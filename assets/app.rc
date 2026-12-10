@@ -5,6 +5,8 @@
 
 ICON_APP ICON "assets/socd.ico"
 ICON_PAUSE ICON "assets/pause.ico"
+ICON_WAIT ICON "assets/wait.ico"
+ICON_UNAVAILABLE ICON "assets/unavailable.ico"
 1 RT_MANIFEST "assets/app.manifest"
 
 1 VERSIONINFO
@@ -16,9 +18,9 @@ BEGIN
  BLOCK "StringFileInfo" BEGIN
   BLOCK "040904B0" BEGIN
    VALUE "FileDescription","SOCD Desk\0"
-   VALUE "FileVersion","1.0.0-rc.1\0"
+   VALUE "FileVersion","1.0.0-rc.2\0"
    VALUE "ProductName","SOCD Desk\0"
-   VALUE "ProductVersion","1.0.0-rc.1\0"
+   VALUE "ProductVersion","1.0.0-rc.2\0"
   END
  END
  BLOCK "VarFileInfo" BEGIN VALUE "Translation",0x0409,1200 END

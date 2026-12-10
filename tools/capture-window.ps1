@@ -74,7 +74,9 @@ try {
     $tree=$auto.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
     $names=@($tree | ForEach-Object { $_.Current.Name })
     $names | Set-Content (Join-Path $dir accessible-names.txt) -Encoding UTF8
-    if ($names -notcontains 'Применить') {throw 'Apply inaccessible by name'}
+    if ($names -notcontains 'Применить' -and $names -notcontains 'Apply') {
+        throw 'Apply inaccessible by name'
+    }
     $samples+=MemorySample 'settings'
     for ($i=0;$i -lt 12;$i++) { Press 10; Press 12 }
     Start-Sleep -Milliseconds 180

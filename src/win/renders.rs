@@ -14,7 +14,7 @@ pub fn initial(cfg: Config) -> Display {
         down: 0,
         output: 0,
         startup: false,
-        restricted: false,
+        settings_dirty: false,
         notice: String::new(),
         order: 0,
         expected: Vec::new(),
@@ -74,15 +74,16 @@ pub fn run(dir: &std::path::Path) -> i32 {
                 ("welcome-2", Status::Starting, View::Welcome),
                 ("welcome-3", Status::Starting, View::Welcome),
                 ("about", Status::Active, View::About),
+                ("tray-menu", Status::Active, View::TrayMenu),
             ] {
                 let mut d = initial(Config::default());
                 d.view = view;
                 d.cfg.english = english;
                 d.cfg.enabled = status != Status::Off;
                 d.status = status;
-                d.cfg.apps = vec![r"C:\Example\cs2.exe".into()];
-                d.restricted = true;
+                d.cfg.apps = vec![r"C:\Example\game.exe".into()];
                 d.startup = true;
+                d.settings_dirty = view == View::Settings;
                 if name == "pairs-off" {
                     d.cfg.bindings.modes = [crate::engine::Mode::Off; 2];
                 }

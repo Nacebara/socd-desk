@@ -72,12 +72,12 @@ impl Monitor {
                         KEY_EVENT => RAW_KEY,
                         _ => break,
                     };
-                    preview.event(value as usize, key, kind == DEVICE_STATUS);
                     if unsafe { PostMessageW(target as HWND, msg, key as usize, value as isize) }
                         == 0
                     {
                         break;
                     }
+                    preview.event(value as usize, key, kind == DEVICE_STATUS);
                 }
                 peer.store(0, Relaxed);
                 unsafe {

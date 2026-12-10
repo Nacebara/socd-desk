@@ -18,7 +18,7 @@ CASE_STEPS = {
     "vertical": 4,
     "vertical_reverse": 4,
     "both_pairs": 8,
-    "rapid": 4,
+    "repeat_held": 6,
     "held_before_off": 2,
     "disable_release": 1,
     "off_releases": 2,
@@ -48,6 +48,8 @@ def summarize(source, output):
          "p50", "p95", "p99", "p99.9", "max"]
     )
     for case, steps in CASE_STEPS.items():
+        if case == "repeat_held" and (case, 0) not in groups and ("rapid", 0) in groups:
+            case, steps = "rapid", 4  # Older reports used the repeated conflict fixture.
         fields = ["control_us"] if case in CONTROL_CASES else ["delivery_us"]
         if case not in CONTROL_CASES | NO_CALLBACK:
             fields.append("callback_us")

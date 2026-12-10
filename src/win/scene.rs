@@ -1,6 +1,10 @@
 //! Coordinates are device-independent pixels in the designer's 760 × 580 frame.
 use super::{canvas::*, input::Status};
-use crate::{config::Config, engine::Mode, probe::ResultState};
+use crate::{
+    config::{Config, Scope},
+    engine::Mode,
+    probe::ResultState,
+};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Home,
@@ -9,6 +13,7 @@ pub enum View {
     Welcome,
     About,
     Hotkey,
+    TrayMenu,
 }
 impl View {
     pub fn indicator(self) -> Option<(f32, f32)> {
@@ -42,6 +47,7 @@ pub const ABOUT: i32 = 62;
 pub const LICENSE: i32 = 63;
 pub const FOLDER: i32 = 64;
 pub const RELEASES: i32 = 65;
+pub const RELEASE_URL: Option<&str> = option_env!("SOCD_EFFECTIVE_RELEASE_URL");
 pub const COPY: i32 = 66;
 pub const ELEVATE: i32 = 67;
 pub const BEGIN: i32 = 70;
@@ -63,7 +69,7 @@ pub struct Display {
     pub down: u8,
     pub output: u8,
     pub startup: bool,
-    pub restricted: bool,
+    pub settings_dirty: bool,
     pub notice: String,
     pub order: usize,
     pub expected: Vec<String>,
@@ -96,10 +102,15 @@ fn r((x, y, w, h): R) -> Rect {
 }
 impl Scene {
     fn box_(&mut self, a: R, rad: f32, bg: u32, edge: u32) {
-        self.marks.push(Mark::Box(r(a), rad, bg, edge, false))
+        self.marks
+            .push(Mark::Box(r(a), rad, Fill::Solid(bg), edge, false))
+    }
+    fn accent(&mut self, a: R, rad: f32) {
+        self.marks
+            .push(Mark::Box(r(a), rad, Fill::Accent, 0, false))
     }
     fn card(&mut self, a: R) {
-        self.box_(a, 14., PANEL, 0xff22252c)
+        self.box_(a, 14., PANEL, CARD_BORDER)
     }
     fn txt(&mut self, a: R, s: impl AsRef<str>, size: f32, c: u32, bold: bool, center: bool) {
         self.marks
@@ -116,17 +127,20 @@ impl Scene {
         })
     }
     fn btn(&mut self, id: i32, a: R, s: &str, active: bool) {
-        self.box_(
-            a,
-            9.,
-            if active { ORANGE } else { RAISED },
-            if active { 0 } else { LINE },
-        );
+        if active {
+            self.accent(a, 9.);
+        } else {
+            self.box_(a, 9., RAISED, LINE);
+        }
         self.txt(a, s, 14., if active { INK } else { TEXT }, active, true);
         self.hit(id, a, s)
     }
     fn toggle(&mut self, id: i32, x: i32, y: i32, on: bool, label: &str) {
-        self.box_((x, y, 44, 26), 13., if on { ORANGE } else { RAISED }, LINE);
+        if on {
+            self.accent((x, y, 44, 26), 13.);
+        } else {
+            self.box_((x, y, 44, 26), 13., SELECTED_TAB, LINE);
+        }
         self.box_(
             (x + if on { 22 } else { 4 }, y + 4, 18, 18),
             9.,
@@ -140,7 +154,11 @@ impl Scene {
         )
     }
     fn tokens(&mut self, x: i32, y: i32, labels: &[String], w: i32) {
-        let each = ((w - 6 * (labels.len() as i32 - 1)) / labels.len().max(1) as i32).clamp(28, 66);
+        self.token_slots(x, y, labels, w, labels.len());
+    }
+    fn token_slots(&mut self, x: i32, y: i32, labels: &[String], w: i32, slots: usize) {
+        let slots = slots.max(1) as i32;
+        let each = ((w - 6 * (slots - 1)) / slots).clamp(28, 66);
         for (i, s) in labels.iter().enumerate() {
             let a = (x + (each + 6) * i as i32, y, each, 29);
             self.box_(a, 6., RAISED, LINE);
@@ -149,6 +167,20 @@ impl Scene {
     }
 }
 impl Display {
+    pub fn tray_labels(&self) -> [String; 4] {
+        [
+            self.tr("Открыть", "Open"),
+            if self.cfg.enabled {
+                self.tr("Выключить", "Turn off")
+            } else {
+                self.tr("Включить", "Turn on")
+            },
+            self.tr("Настройки", "Settings"),
+            self.tr("Выход", "Exit"),
+        ]
+        .map(str::to_owned)
+    }
+
     pub fn tr<'a>(&self, a: &'a str, b: &'a str) -> &'a str {
         if self.cfg.english {
             b
@@ -174,8 +206,10 @@ impl Display {
             Status::Off => t("Обычный ввод", "Standard input"),
             Status::PairsOff => t("Обе пары выключены", "Both pairs are off"),
             Status::Outside => {
-                return if self.cfg.apps.is_empty() {
+                return if self.cfg.scope == Scope::Everywhere {
                     t("Ждёт активное окно", "Waiting for an active window").into()
+                } else if self.cfg.apps.is_empty() {
+                    t("Добавьте приложение", "Add an application").into()
                 } else {
                     format!("{} {}", t("Ждёт окно:", "Waiting for:"), self.app())
                 }
@@ -210,21 +244,22 @@ impl Display {
         let mut s = Scene::default();
         let t = |a, b| self.tr(a, b);
         s.box_((0, 0, 760, 40), 0., BG, 0);
-        s.box_((17, 12, 17, 17), 5., ORANGE, 0);
-        s.txt((43, 0, 92, 40), "SOCD Desk", 15., TEXT, true, false);
+        s.accent((17, 12, 18, 18), 6.);
+        s.txt((43, 0, 104, 40), "SOCD Desk", 15., TEXT, true, false);
         s.txt(
-            (135, 0, 68, 40),
+            (148, 0, 104, 40),
             env!("CARGO_PKG_VERSION"),
             13.,
             SECOND,
             false,
             false,
         );
-        s.txt((695, 0, 33, 40), "−", 17., SECOND, false, true);
-        s.hit(MIN, (695, 0, 33, 40), t("Свернуть", "Minimize"));
-        s.txt((728, 0, 32, 40), "×", 18., SECOND, false, true);
-        s.hit(CLOSE, (728, 0, 32, 40), t("Закрыть", "Close"));
+        s.txt((668, 0, 46, 40), "−", 17., SECOND, false, true);
+        s.hit(MIN, (668, 0, 46, 40), t("Свернуть", "Minimize"));
+        s.txt((714, 0, 46, 40), "×", 18., SECOND, false, true);
+        s.hit(CLOSE, (714, 0, 46, 40), t("Закрыть", "Close"));
         s.box_((0, 39, 760, 1), 0., LINE, 0);
+        s.box_((0, 0, 759, 579), 12., 0, FRAME_BORDER);
         if matches!(self.view, View::Home | View::Check | View::Settings) {
             s.box_((21, 53, 328, 43), 11., PANEL, LINE);
             for ((id, x, w, v), label) in TABS.into_iter().zip([
@@ -233,7 +268,7 @@ impl Display {
                 t("Настройки", "Settings"),
             ]) {
                 let a = (x, 58, w, 33);
-                s.box_(a, 8., if self.view == v { RAISED } else { 0 }, 0);
+                s.box_(a, 8., if self.view == v { SELECTED_TAB } else { 0 }, 0);
                 s.txt(
                     a,
                     label,
@@ -253,7 +288,7 @@ impl Display {
                         h: 2.,
                     },
                     1.,
-                    ORANGE,
+                    Fill::Solid(ORANGE),
                     0,
                     false,
                 ));
@@ -263,10 +298,27 @@ impl Display {
             View::Home => self.home(&mut s),
             View::Settings => self.settings(&mut s),
             View::Check => self.check(&mut s),
+            View::TrayMenu => {
+                s.card((436, 316, 274, 180));
+                for (i, label) in self.tray_labels().iter().enumerate() {
+                    let y = 325 + i as i32 * 40;
+                    if i == 0 {
+                        s.box_((447, y, 252, 36), 8., SELECTED_TAB, LINE);
+                    }
+                    s.txt((462, y, 219, 36), label, 15., TEXT, false, false);
+                }
+                s.accent((664, 525, 26, 26), 8.);
+                s.txt((664, 525, 26, 26), "✓", 14., INK, true, true);
+            }
             _ => self.overlay(&mut s),
         }
         if !self.notice.is_empty() && self.view != View::Home {
-            s.txt((22, 548, 413, 27), &self.notice, 12., TEXT, false, false)
+            let area = if self.view == View::Settings {
+                (39, 456, 314, 54)
+            } else {
+                (22, 548, 413, 27)
+            };
+            s.txt(area, &self.notice, 12., TEXT, false, false)
         }
         if let Some((id, pressed)) = self.pointer {
             if let Some(hit) = s.hits.iter().find(|h| h.id == id) {
@@ -278,7 +330,8 @@ impl Display {
                 };
                 let stroke = if pressed { 0xccf78b35 } else { 0x66ffffff };
                 let radius = if id == POWER { 45. } else { 8. };
-                s.marks.push(Mark::Box(area, radius, 0, stroke, false));
+                s.marks
+                    .push(Mark::Box(area, radius, Fill::Solid(0), stroke, false));
             }
         }
         if let Some(h) = s.hits.iter().find(|h| h.id == self.focus) {
@@ -294,8 +347,10 @@ impl Display {
                 w: a.w - 4.,
                 h: a.h - 4.,
             };
-            s.marks.push(Mark::Box(inner, 6., 0, BG, false));
-            s.marks.push(Mark::Box(a, 8., 0, ORANGE, false));
+            s.marks
+                .push(Mark::Box(inner, 6., Fill::Solid(0), BG, false));
+            s.marks
+                .push(Mark::Box(a, 8., Fill::Solid(0), ORANGE, false));
         }
         s
     }
@@ -309,25 +364,36 @@ impl Display {
             Status::Off | Status::PairsOff => t("Выключено", "Off"),
             _ => t("Пауза", "Paused"),
         };
-        s.box_((40, 132, 126, 29), 15., RAISED, LINE);
-        s.txt((65, 132, 95, 29), state, 14., TEXT, false, false);
-        let confirmed = self.status == Status::Active;
-        s.box_(
-            (51, 142, 9, 9),
-            4.5,
-            if confirmed { ORANGE } else { 0 },
-            if confirmed { 0 } else { SECOND },
-        );
+        let elevation = self.status == Status::Privilege || self.elevation_available;
+        let scope_pause = elevation || self.status == Status::Outside;
+        if !scope_pause {
+            s.box_((40, 132, 126, 29), 15., RAISED, LINE);
+            s.txt((65, 132, 95, 29), state, 14., TEXT, false, false);
+            let confirmed = self.status == Status::Active;
+            s.box_(
+                (51, 142, 9, 9),
+                4.5,
+                if confirmed { ORANGE } else { 0 },
+                if confirmed { 0 } else { SECOND },
+            );
+        }
         let on = self.cfg.enabled;
-        s.box_(
-            (110, 185, 92, 92),
-            46.,
-            if on { POWER_FILL } else { RAISED },
-            if on { ORANGE } else { LINE },
-        );
+        if on {
+            for (grow, tint) in [(21, 0x06), (14, 0x0b), (8, 0x23)] {
+                s.box_(
+                    (110 - grow, 185 - grow, 92 + 2 * grow, 92 + 2 * grow),
+                    (46 + grow) as f32,
+                    (tint << 24) | (ORANGE & 0x00ffffff),
+                    0,
+                );
+            }
+            s.accent((110, 185, 92, 92), 46.);
+        } else {
+            s.box_((110, 185, 92, 92), 46., RAISED, LINE);
+        }
         s.marks.push(Mark::Power(
             rect(143, 216, 26, 29),
-            if on { ORANGE } else { TEXT },
+            if on { INK } else { TEXT },
         ));
         s.hit(
             POWER,
@@ -350,20 +416,16 @@ impl Display {
             true,
             true,
         );
-        let elevation = self.status == Status::Privilege || self.elevation_available;
         s.txt(
-            if elevation {
-                (36, 315, 240, 39)
-            } else {
-                (36, 320, 240, 52)
-            },
+            (36, 320, 240, 52),
             format!(
-                "{}\n{}",
+                "{}\n{} {}",
                 if on {
                     t("Нажмите, чтобы выключить", "Press to turn off")
                 } else {
                     t("Нажмите, чтобы включить", "Press to turn on")
                 },
+                t("или", "or"),
                 self.hot_label
             ),
             14.,
@@ -371,25 +433,7 @@ impl Display {
             false,
             true,
         );
-        if elevation {
-            s.txt(
-                (36, 355, 240, 24),
-                t("Окно с повышенными правами", "Target window runs elevated"),
-                13.,
-                SECOND,
-                false,
-                true,
-            );
-            s.btn(
-                ELEVATE,
-                (34, 381, 244, 30),
-                t(
-                    "Перезапустить от администратора",
-                    "Restart as administrator",
-                ),
-                false,
-            )
-        } else {
+        if !scope_pause {
             s.txt(
                 (39, 376, 239, 38),
                 self.status_line(),
@@ -397,7 +441,7 @@ impl Display {
                 SECOND,
                 false,
                 false,
-            )
+            );
         }
         s.label((324, 128, 389, 25), t("ЧТО ПОЛУЧАЕТ ИГРА", "GAME INPUT"));
         for (i, x, y) in [
@@ -420,7 +464,11 @@ impl Display {
             s.marks.push(Mark::Box(
                 r(a),
                 12.,
-                if active { ORANGE } else { RAISED },
+                if active {
+                    Fill::Accent
+                } else {
+                    Fill::Solid(RAISED)
+                },
                 LINE,
                 suppressed,
             ));
@@ -528,13 +576,53 @@ impl Display {
             s.card((x, 437, w, 99))
         }
         s.label((39, 450, 191, 24), t("РАБОТАЕТ В", "APPLICATIONS"));
-        let scoped = if self.cfg.apps.is_empty() {
-            t("Везде", "Everywhere").to_owned()
-        } else {
-            self.app()
+        let scoped = match self.cfg.scope {
+            Scope::Everywhere => t("Везде", "Everywhere").to_owned(),
+            Scope::Selected if self.cfg.apps.is_empty() => t("Список пуст", "No apps").into(),
+            Scope::Selected => self.app(),
         };
-        s.btn(APPLIST, (39, 478, 95, 28), &scoped, false);
-        s.btn(ADD, (138, 478, 100, 28), t("+ Добавить", "+ Add"), false);
+        if scope_pause {
+            s.box_((162, 450, 72, 24), 12., RAISED, LINE);
+            s.txt(
+                (162, 450, 72, 24),
+                t("Пауза", "Paused"),
+                12.,
+                TEXT,
+                false,
+                true,
+            );
+        }
+        if elevation {
+            s.txt(
+                (39, 473, 195, 28),
+                t("Окно с повышенными правами", "Target window runs elevated"),
+                11.,
+                SECOND,
+                false,
+                false,
+            );
+            let a = (35, 502, 202, 30);
+            let label = t(
+                "Перезапустить от администратора",
+                "Restart as administrator",
+            );
+            s.box_(a, 8., RAISED, LINE);
+            s.txt(a, label, 10., TEXT, true, true);
+            s.hit(ELEVATE, a, label);
+        } else {
+            s.btn(APPLIST, (39, 478, 95, 28), &scoped, false);
+            s.btn(ADD, (138, 478, 100, 28), t("+ Добавить", "+ Add"), false);
+            if scope_pause {
+                s.txt(
+                    (39, 508, 196, 24),
+                    self.status_line(),
+                    12.,
+                    SECOND,
+                    false,
+                    false,
+                );
+            }
+        }
         s.label((282, 450, 195, 24), t("ГОРЯЧАЯ КЛАВИША", "SHORTCUT"));
         s.tokens(
             283,
@@ -642,7 +730,7 @@ impl Display {
             (225, t("Получено", "Received"), &self.received),
         ] {
             s.txt((344, y, 365, 23), label, 14., SECOND, false, false);
-            s.tokens(344, y + 25, v, 371);
+            s.token_slots(344, y + 25, v, 316, self.expected.len().max(v.len()));
         }
         let banner = match self.result {
             ResultState::Passed => t("Проверка пройдена", "Test passed"),
@@ -654,14 +742,14 @@ impl Display {
         let banner_x = if done {
             s.box_((345, 349, 36, 36), 18., ORANGE, 0);
             s.txt((345, 349, 36, 36), "✓", 16., INK, true, true);
-            394
+            389
         } else {
             344
         };
         s.txt(
-            (banner_x, 326, 584 - banner_x, 31),
+            (banner_x, 326, 595 - banner_x, 31),
             banner,
-            16.,
+            15.,
             TEXT,
             true,
             false,
@@ -694,11 +782,8 @@ impl Display {
             false,
         );
         for (i, (label, n)) in [
-            (
-                t("Получено событий", "Received"),
-                self.received.len() as u64,
-            ),
-            (t("Сбои доставки", "Delivery errors"), self.counters[2]),
+            (t("События", "Events"), self.received.len() as u64),
+            (t("Сбои", "Errors"), self.counters[2]),
             (t("Сбросы", "Resets"), self.counters[0]),
         ]
         .iter()
@@ -728,11 +813,16 @@ impl Display {
             t("ОБЛАСТЬ ДЕЙСТВИЯ", "APPLICATION SCOPE"),
         );
         for (id, y, selected, label) in [
-            (GLOBAL, 155, !self.restricted, t("Везде", "Everywhere")),
+            (
+                GLOBAL,
+                155,
+                self.cfg.scope == Scope::Everywhere,
+                t("Везде", "Everywhere"),
+            ),
             (
                 LIMITED,
                 185,
-                self.restricted,
+                self.cfg.scope == Scope::Selected,
                 t("Только выбранные приложения", "Selected applications only"),
             ),
         ] {
@@ -765,10 +855,15 @@ impl Display {
             false,
             false,
         );
+        let app_list_label = t("Список приложений", "Application list");
         s.hit(
             APPLIST,
             (40, 222, 265, 36),
-            t("Список приложений", "Application list"),
+            if self.cfg.apps.is_empty() {
+                app_list_label.to_owned()
+            } else {
+                format!("{app_list_label} · {}", self.app())
+            },
         );
         if !self.cfg.apps.is_empty() {
             s.txt((311, 222, 39, 36), "×", 18., SECOND, false, true);
@@ -846,8 +941,25 @@ impl Display {
             false,
             false,
         );
-        s.btn(RU, (566, 257, 84, 29), "Русский", !self.cfg.english);
-        s.btn(EN, (654, 257, 68, 29), "English", self.cfg.english);
+        s.box_((562, 254, 161, 35), 9., BG, LINE);
+        for (id, x, w, selected, label) in [
+            (RU, 566, 82, !self.cfg.english, "Русский"),
+            (EN, 649, 70, self.cfg.english, "English"),
+        ] {
+            let area = (x, 257, w, 29);
+            if selected {
+                s.box_(area, 7., SELECTED_TAB, 0);
+            }
+            s.txt(
+                area,
+                label,
+                14.,
+                if selected { TEXT } else { SECOND },
+                selected,
+                true,
+            );
+            s.hit(id, area, label);
+        }
         s.label((406, 383, 317, 22), t("ДИАГНОСТИКА", "DIAGNOSTICS"));
         for (i, (label, n)) in [
             (t("Сбросы", "Resets"), self.counters[0].to_string()),
@@ -879,9 +991,9 @@ impl Display {
         );
         s.box_((0, 517, 760, 1), 0., LINE, 0);
         for (id, x, w, label) in [
-            (ABOUT, 19, 88, t("О программе", "About")),
-            (LICENSE, 110, 79, t("Лицензия", "License")),
-            (FOLDER, 193, 128, t("Папка настроек", "Settings folder")),
+            (ABOUT, 19, 106, t("О программе", "About")),
+            (LICENSE, 127, 82, t("Лицензия", "License")),
+            (FOLDER, 211, 135, t("Папка настроек", "Settings folder")),
         ] {
             s.txt((x, 521, w, 28), label, 13., SECOND, false, false);
             s.hit(id, (x, 521, w, 28), label)
@@ -892,15 +1004,63 @@ impl Display {
             t("Отменить правки", "Discard changes"),
             false,
         );
-        s.btn(APPLY, (611, 528, 128, 40), t("Применить", "Apply"), true);
+        s.btn(
+            APPLY,
+            (611, 528, 128, 40),
+            t("Применить", "Apply"),
+            self.settings_dirty,
+        );
     }
     fn overlay(&self, s: &mut Scene) {
         let t = |a, b| self.tr(a, b);
         s.card((52, 92, 656, 389));
-        let (title,body)=match self.view{
- View::Welcome=>match self.page{0=>(t("Добро пожаловать","Welcome"),t("SOCD Desk управляет парами A/D и W/S. Если зажать обе клавиши, побеждает последняя. При её отпускании возвращается удерживаемая.","SOCD Desk manages A/D and W/S. Hold both keys and the last press wins. Release it and the held key resumes.")),1=>(t("Где включить обработку?","Choose the application scope"),t("Выберите игру из открытых окон или оставьте обработку во всех обычных приложениях.","Choose a running game or enable processing in all standard applications.")),_=>(t("Перед началом игры","Before playing"),t("Программа использует хук клавиатуры и SendInput. Античиты и антивирусы могут реагировать на них. В некоторых играх Snap Tap запрещён. Проверьте правила сервера. Риск использования принимаете вы.","This app uses a keyboard hook and SendInput. Anti-cheat and antivirus software may flag them. Some games forbid Snap Tap. Check server rules. You accept responsibility for use."))},
- View::Hotkey=>if self.capture.is_some(){(t("Переназначение","Rebind key"),t("Нажмите новую физическую клавишу. Esc — отмена.","Press a new physical key. Escape cancels."))}else{(t("Горячая клавиша","Toggle shortcut"),t("Нажмите сочетание с Ctrl, Alt или Shift. Esc — отмена.","Press a combination with Ctrl, Alt or Shift. Escape cancels."))},
- _=>(t("О программе","About SOCD Desk"),t("Обновления публикуются на странице релизов. Проверить новую версию можно вручную.","Updates are published on the Releases page. Check there manually for a new version."))};
+        let (title, body) = match self.view {
+            View::Welcome => match self.page {
+                0 => (
+                    t("Добро пожаловать", "Welcome"),
+                    t(
+                        "SOCD Desk управляет парами A/D и W/S. Если зажать обе клавиши, побеждает последняя. При её отпускании возвращается удерживаемая.",
+                        "SOCD Desk manages A/D and W/S. Hold both keys and the last press wins. Release it and the held key resumes.",
+                    ),
+                ),
+                1 => (
+                    t("Где включить обработку?", "Choose the application scope"),
+                    t(
+                        "Выберите приложение или явно включите обработку везде. Можно продолжить с пустым списком и добавить приложение позже.",
+                        "Choose an application or explicitly enable processing everywhere. You can continue with an empty list and add an application later.",
+                    ),
+                ),
+                _ => (
+                    t("Перед началом игры", "Before playing"),
+                    t(
+                        "Программа использует хук клавиатуры и SendInput. Античиты и антивирусы могут реагировать на них. В некоторых играх Snap Tap запрещён. Проверьте правила сервера. Риск использования принимаете вы.",
+                        "This app uses a keyboard hook and SendInput. Anti-cheat and antivirus software may flag them. Some games forbid Snap Tap. Check server rules. You accept responsibility for use.",
+                    ),
+                ),
+            },
+            View::Hotkey if self.capture.is_some() => (
+                t("Переназначение", "Rebind key"),
+                t(
+                    "Нажмите новую физическую клавишу. Esc — отмена.",
+                    "Press a new physical key. Escape cancels.",
+                ),
+            ),
+            View::Hotkey => (
+                t("Горячая клавиша", "Toggle shortcut"),
+                t(
+                    "Нажмите сочетание с Ctrl, Alt или Shift. Esc — отмена.",
+                    "Press a combination with Ctrl, Alt or Shift. Escape cancels.",
+                ),
+            ),
+            _ => (
+                t("О программе", "About SOCD Desk"),
+                if RELEASE_URL.is_some() {
+                    t("Новые версии доступны на странице релизов.", "New versions are available on the Releases page.")
+                } else {
+                    t("Публичная страница загрузки пока не указана.", "The public download page has not been configured.")
+                },
+            ),
+        };
         s.label(
             (78, 114, 570, 25),
             if self.view == View::Welcome {
@@ -916,17 +1076,30 @@ impl Display {
                 if self.page == 1 {
                     s.btn(
                         GLOBAL,
-                        (80, 322, 138, 38),
+                        (80, 322, 112, 38),
                         t("Везде", "Everywhere"),
-                        !self.restricted,
+                        self.cfg.scope == Scope::Everywhere,
                     );
                     s.btn(
                         RUNNING,
-                        (230, 322, 188, 38),
+                        (204, 322, 174, 38),
                         t("Из запущенных", "Running apps"),
-                        self.restricted,
+                        false,
                     );
-                    s.txt((430, 322, 235, 38), self.app(), 14., TEXT, false, false)
+                    s.btn(
+                        ADD,
+                        (390, 322, 154, 38),
+                        t("+ Добавить EXE", "+ Add EXE"),
+                        false,
+                    );
+                    let scope = match self.cfg.scope {
+                        Scope::Everywhere => t("Везде", "Everywhere").to_owned(),
+                        Scope::Selected if self.cfg.apps.is_empty() => {
+                            t("Список пуст", "No applications").into()
+                        }
+                        Scope::Selected => self.app(),
+                    };
+                    s.txt((80, 366, 570, 26), scope, 14., SECOND, false, false);
                 }
                 s.btn(
                     NEXT,
@@ -965,7 +1138,9 @@ impl Display {
                     t("Лицензия", "License"),
                     false,
                 );
-                s.btn(RELEASES, (78, 361, 140, 38), t("Релизы", "Releases"), false);
+                if RELEASE_URL.is_some() {
+                    s.btn(RELEASES, (78, 361, 140, 38), t("Релизы", "Releases"), false);
+                }
                 s.btn(
                     COPY,
                     (226, 361, 254, 38),

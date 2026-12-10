@@ -1,5 +1,11 @@
 use crate::{engine::Mode, runtime::Bindings};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Everywhere,
+    Selected,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Config {
     pub bindings: Bindings,
@@ -9,6 +15,7 @@ pub struct Config {
     pub beep: bool,
     pub diagnostics: bool,
     pub strict_keyboard: bool,
+    pub scope: Scope,
     pub apps: Vec<String>,
 }
 
@@ -22,6 +29,7 @@ impl Default for Config {
             beep: false,
             diagnostics: false,
             strict_keyboard: false,
+            scope: Scope::Selected,
             apps: Vec::new(),
         }
     }
@@ -42,6 +50,30 @@ fn absolute_windows_path(path: &str) -> bool {
 }
 
 impl Config {
+    pub fn with_settings_edits(&self, original: &Self, edited: &Self) -> Self {
+        let mut current = self.clone();
+        if edited.hotkey != original.hotkey {
+            current.hotkey = edited.hotkey;
+        }
+        if edited.english != original.english {
+            current.english = edited.english;
+        }
+        if edited.beep != original.beep {
+            current.beep = edited.beep;
+        }
+        if edited.diagnostics != original.diagnostics {
+            current.diagnostics = edited.diagnostics;
+        }
+        if edited.strict_keyboard != original.strict_keyboard {
+            current.strict_keyboard = edited.strict_keyboard;
+        }
+        if edited.scope != original.scope || edited.apps != original.apps {
+            current.scope = edited.scope;
+            current.apps.clone_from(&edited.apps);
+        }
+        current
+    }
+
     pub fn valid(&self) -> bool {
         let keys = self.bindings.scans;
         keys.iter()
@@ -80,6 +112,7 @@ impl Config {
         let mut section = false;
         let mut values = None;
         let mut apps = None;
+        let mut scope = None;
         let mut strict_keyboard = false;
         for line in text.lines().map(str::trim_start) {
             if line.starts_with('[') {
@@ -102,6 +135,9 @@ impl Config {
                 if key.trim().eq_ignore_ascii_case("apps") {
                     apps = Some(value);
                 }
+                if key.trim().eq_ignore_ascii_case("scope") {
+                    scope = Some(value.trim());
+                }
             }
         }
         let v = values?
@@ -109,7 +145,7 @@ impl Config {
             .map(str::parse::<u16>)
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
-        let [a, b, c, d, x, y, hotkey, enabled, english, beep, diagnostics, 1] = v[..] else {
+        let [a, b, c, d, x, y, hotkey, enabled, english, beep, diagnostics, version] = v[..] else {
             return None;
         };
         if [enabled, english, beep, diagnostics]
@@ -118,6 +154,17 @@ impl Config {
         {
             return None;
         }
+        let apps: Vec<_> = apps?
+            .split('|')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let scope = match (version, scope) {
+            (1, None) if apps.is_empty() => Scope::Everywhere,
+            (1, None) | (2, Some("selected")) => Scope::Selected,
+            (2, Some("everywhere")) => Scope::Everywhere,
+            _ => return None,
+        };
         let cfg = Self {
             bindings: Bindings {
                 scans: [
@@ -134,11 +181,8 @@ impl Config {
             beep: beep != 0,
             diagnostics: diagnostics != 0,
             strict_keyboard,
-            apps: apps?
-                .split('|')
-                .filter(|p| !p.is_empty())
-                .map(str::to_owned)
-                .collect(),
+            scope,
+            apps,
         };
         cfg.valid().then_some(cfg)
     }
@@ -146,8 +190,12 @@ impl Config {
     pub fn encode(&self) -> Vec<u8> {
         let [a, b, c, d] = self.bindings.scans;
         let [x, y] = self.bindings.modes.map(|m| m as u8);
+        let scope = match self.scope {
+            Scope::Everywhere => "everywhere",
+            Scope::Selected => "selected",
+        };
         let text = format!(
-            "\u{feff}[config]\r\nvalues={a} {b} {c} {d} {x} {y} {} {} {} {} {} 1\r\napps={}\r\nstrict_keyboard={}\r\n",
+            "\u{feff}[config]\r\nvalues={a} {b} {c} {d} {x} {y} {} {} {} {} {} 2\r\napps={}\r\nstrict_keyboard={}\r\nscope={scope}\r\n",
             self.hotkey,
             u8::from(self.enabled),
             u8::from(self.english),
@@ -172,6 +220,7 @@ mod tests {
         config.strict_keyboard = true;
         assert_eq!(config.bindings.modes, [Mode::Neutral, Mode::Off]);
         assert_eq!(config.apps[0], "C:\\Игры\\game.exe");
+        assert!(config.scope == Scope::Selected);
         assert!(!config.enabled);
         assert!(config.english && config.beep && config.diagnostics);
         assert!(Config::decode(&config.encode()).is_some_and(|c| c == config));
@@ -179,5 +228,33 @@ mod tests {
         assert!(
             Config::decode(b"[config]\nvalues=30 30 17 31 2 1 1656 0 0 0 0 1\napps=\n").is_none()
         );
+    }
+
+    #[test]
+    fn legacy_global_and_new_empty_selection_are_distinct() {
+        let legacy = b"[config]\nvalues=30 32 17 31 1 1 1657 1 0 0 0 1\napps=\n";
+        assert!(Config::decode(legacy).is_some_and(|c| c.scope == Scope::Everywhere));
+        let config = Config::default();
+        assert!(config.apps.is_empty() && config.scope == Scope::Selected);
+        assert!(Config::decode(&config.encode()).is_some_and(|c| c == config));
+        let missing_scope = b"[config]\nvalues=30 32 17 31 1 1 1657 1 0 0 0 2\napps=\n";
+        assert!(Config::decode(missing_scope).is_none());
+    }
+
+    #[test]
+    fn settings_edits_merge_with_changes_made_on_home() {
+        let original = Config::default();
+        let edited = Config {
+            english: true,
+            ..original.clone()
+        };
+        let mut current = original.clone();
+        current.enabled = false;
+        current.bindings.modes[0] = Mode::Neutral;
+        current.apps.push(r"C:\Games\game.exe".into());
+        let combined = current.with_settings_edits(&original, &edited);
+        assert!(combined.english && !combined.enabled);
+        assert!(combined.bindings == current.bindings);
+        assert_eq!(combined.apps, current.apps);
     }
 }

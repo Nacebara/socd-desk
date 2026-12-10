@@ -13,6 +13,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
+    },
     Graphics::Gdi::*,
     System::{DataExchange::*, Memory::*, Threading::*},
     UI::{Accessibility::*, HiDpi::GetDpiForWindow, Shell::*, WindowsAndMessaging::*},
@@ -97,6 +101,22 @@ pub unsafe fn animations() -> bool {
             0,
         ) != 0
         && enabled != 0
+}
+pub unsafe fn frame_style(h: HWND) {
+    let dark = i32::from(!high());
+    // Both attributes are optional. Older DWM versions can decline either request.
+    DwmSetWindowAttribute(
+        h,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        (&dark as *const i32).cast(),
+        4,
+    );
+    DwmSetWindowAttribute(
+        h,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        (&DWMWCP_ROUND as *const i32).cast(),
+        4,
+    );
 }
 pub unsafe fn high() -> bool {
     let mut h = HIGHCONTRASTW {
@@ -426,6 +446,19 @@ pub unsafe fn elevate(h: HWND) -> bool {
         > 32
 }
 pub unsafe fn choose(h: HWND, labels: &[String]) -> Option<usize> {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p);
+    let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+    let mut r = RECT::default();
+    if !focus.is_null() && GetWindowRect(focus, &mut r) != 0 {
+        p = POINT {
+            x: r.left,
+            y: r.bottom,
+        };
+    }
+    popup(h, labels, p)
+}
+pub unsafe fn popup(h: HWND, labels: &[String], p: POINT) -> Option<usize> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return None;
@@ -437,15 +470,6 @@ pub unsafe fn choose(h: HWND, labels: &[String]) -> Option<usize> {
             i + 1,
             wide(&label.replace('&', "&&")).as_ptr(),
         );
-    }
-    let mut p = POINT::default();
-    GetCursorPos(&mut p);
-    let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
-    if !focus.is_null() {
-        let mut r = RECT::default();
-        GetWindowRect(focus, &mut r);
-        p.x = r.left;
-        p.y = r.bottom;
     }
     let id = TrackPopupMenu(
         menu,

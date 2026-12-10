@@ -114,18 +114,25 @@ extern "system" {
     fn GdipBitmapGetPixel(img: Obj, x: i32, y: i32, pixel: *mut u32) -> i32;
 }
 pub const BG: u32 = 0xff0e0f12;
+pub const FRAME_BORDER: u32 = 0xff2a2d35;
 pub const PANEL: u32 = 0xff16181d;
+pub const CARD_BORDER: u32 = 0xff22252c;
 pub const RAISED: u32 = 0xff1d2027;
+pub const SELECTED_TAB: u32 = 0xff262a33;
 pub const LINE: u32 = 0xff2f333c;
 pub const TEXT: u32 = 0xfff2f1ee;
 pub const SECOND: u32 = 0xffa7a59d;
 pub const ORANGE: u32 = 0xfff78b35;
 pub const END: u32 = 0xffffb866;
 pub const INK: u32 = 0xff1a0f05;
-pub const POWER_FILL: u32 = 0xff2a211c;
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fill {
+    Solid(u32),
+    Accent,
+}
 #[derive(Clone, PartialEq)]
 pub enum Mark {
-    Box(Rect, f32, u32, u32, bool),
+    Box(Rect, f32, Fill, u32, bool),
     Text(Rect, String, f32, u32, bool, bool),
     Power(Rect, u32),
     Stroke(Rect, u32),
@@ -233,7 +240,7 @@ fn rasterize(marks: &[Mark], scale: f32, high: bool, area: Option<RECT>) -> Opti
             } else {
                 use windows_sys::Win32::Graphics::Gdi::*;
                 let index = match c {
-                    BG | PANEL | RAISED | POWER_FILL | 0xff2a2e38 | 0xff090a0d => COLOR_WINDOW,
+                    BG | PANEL | RAISED | SELECTED_TAB | 0xff2a2e38 | 0xff090a0d => COLOR_WINDOW,
                     ORANGE | END => COLOR_HIGHLIGHT,
                     INK => COLOR_HIGHLIGHTTEXT,
                     _ => COLOR_WINDOWTEXT,
@@ -259,7 +266,7 @@ fn rasterize(marks: &[Mark], scale: f32, high: bool, area: Option<RECT>) -> Opti
                 continue;
             }
             match m {
-                Mark::Box(_, _, 0, 0, _) | Mark::Stroke(_, 0) => {}
+                Mark::Box(_, _, Fill::Solid(0), 0, _) | Mark::Stroke(_, 0) => {}
                 Mark::Box(r, radius, fill, edge, dash) => {
                     let mut p = null_mut();
                     GdipCreatePath(0, &mut p);
@@ -273,13 +280,17 @@ fn rasterize(marks: &[Mark], scale: f32, high: bool, area: Option<RECT>) -> Opti
                         GdipAddPathArc(p, x, y, d, d, a, 90.);
                     }
                     GdipClosePathFigure(p);
-                    if *fill != 0 && (!high || fill >> 24 == 0xff) {
+                    let fill_color = match fill {
+                        Fill::Solid(c) => *c,
+                        Fill::Accent => ORANGE,
+                    };
+                    if fill_color != 0 && (!high || fill_color >> 24 == 0xff) {
                         let mut b = null_mut();
-                        if *fill == ORANGE && !high {
+                        if *fill == Fill::Accent && !high {
                             let (start, end) = gradient_points(r);
                             GdipCreateLineBrush(&start, &end, ORANGE, END, 0, &mut b);
                         } else {
-                            GdipCreateSolidFill(color(*fill), &mut b);
+                            GdipCreateSolidFill(color(fill_color), &mut b);
                         }
                         GdipFillPath(g, b, p);
                         GdipDeleteBrush(b);
@@ -364,8 +375,8 @@ mod tests {
     fn cropped_raster_preserves_the_full_frame_pixels() {
         let _session = Session::start().expect("GDI+");
         let marks = [
-            Mark::Box(rect(17, 15, 110, 75), 9., PANEL, LINE, false),
-            Mark::Box(rect(28, 24, 49, 37), 9., ORANGE, LINE, false),
+            Mark::Box(rect(17, 15, 110, 75), 9., Fill::Solid(PANEL), LINE, false),
+            Mark::Box(rect(28, 24, 49, 37), 9., Fill::Accent, LINE, false),
             Mark::Text(rect(29, 24, 47, 36), "W".into(), 17., INK, true, true),
         ];
         let area = RECT {
