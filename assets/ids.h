@@ -1,6 +1,8 @@
 #define ICON_APP 101
 #define ICON_PAUSE 102
 #define D_MAIN 103
+#define ICON_WAIT 104
+#define ICON_UNAVAILABLE 105
 #define NAV_HOME 1001
 #define NAV_CHECK 1002
 #define NAV_SETTINGS 1003

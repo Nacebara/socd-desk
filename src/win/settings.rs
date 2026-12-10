@@ -1,4 +1,4 @@
-use super::{layout::*, wide};
+use super::wide;
 use crate::config::{Config, MAX_FILE};
 use std::{
     fs::{self, OpenOptions},
@@ -11,14 +11,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Globalization::{CompareStringOrdinal, CSTR_EQUAL},
     Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     System::{Com::CoTaskMemFree, Registry::*},
-    UI::{
-        Controls::{Dialogs::*, *},
-        Input::KeyboardAndMouse::*,
-        Shell::*,
-        WindowsAndMessaging::*,
-    },
+    UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, Shell::*},
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -63,28 +59,38 @@ pub fn load(path: &Path) -> Loaded {
 }
 
 pub fn save(path: &Path, config: &Config) -> io::Result<()> {
-    let temp = path.with_extension("tmp");
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&temp)?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = path.with_extension(format!("{}-{stamp}.tmp", std::process::id()));
+    let mut f = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temp)?;
+    let written = (|| {
         f.write_all(&config.encode())?;
-        f.sync_all()?;
+        f.sync_all()
+    })();
+    drop(f);
+    let result = written.and_then(|()| {
+        let ok = unsafe {
+            MoveFileExW(
+                path_units(&temp).as_ptr(),
+                path_units(path).as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
     }
-    let ok = unsafe {
-        MoveFileExW(
-            path_units(&temp).as_ptr(),
-            path_units(path).as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
+    result
 }
 
 pub unsafe fn app_data() -> Option<PathBuf> {
@@ -102,36 +108,6 @@ pub unsafe fn app_data() -> Option<PathBuf> {
     )));
     CoTaskMemFree(raw.cast());
     Some(path.join("SOCD Desk"))
-}
-
-pub unsafe fn text(h: HWND, id: i32, value: &str) {
-    SetDlgItemTextW(h, id, wide(value).as_ptr());
-}
-pub unsafe fn field(h: HWND, id: i32) -> String {
-    let child = GetDlgItem(h, id);
-    let len = GetWindowTextLengthW(child).clamp(0, 12000);
-    let mut buf = vec![0u16; len as usize + 1];
-    let read = GetWindowTextW(child, buf.as_mut_ptr(), buf.len() as i32);
-    String::from_utf16_lossy(&buf[..read.max(0) as usize])
-}
-pub unsafe fn check(h: HWND, id: i32, on: bool) {
-    CheckDlgButton(h, id, if on { BST_CHECKED } else { BST_UNCHECKED });
-}
-pub unsafe fn checked(h: HWND, id: i32) -> bool {
-    IsDlgButtonChecked(h, id) == BST_CHECKED
-}
-
-pub unsafe fn combo(h: HWND, id: i32, values: &[&str], selected: usize) {
-    SendDlgItemMessageW(h, id, CB_RESETCONTENT, 0, 0);
-    for value in values {
-        SendDlgItemMessageW(h, id, CB_ADDSTRING, 0, wide(value).as_ptr() as LPARAM);
-    }
-    SendDlgItemMessageW(h, id, CB_SETCURSEL, selected, 0);
-}
-pub unsafe fn selected(h: HWND, id: i32) -> Option<usize> {
-    SendDlgItemMessageW(h, id, CB_GETCURSEL, 0, 0)
-        .try_into()
-        .ok()
 }
 
 pub unsafe fn key_name(scan: u8) -> String {
@@ -153,30 +129,96 @@ pub unsafe fn bind(h: HWND, id: i32, hotkey: u16) -> bool {
     RegisterHotKey(h, id, modifiers, u32::from(hotkey as u8)) != 0
 }
 
-pub unsafe fn startup_configured() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Startup {
+    Disabled,
+    Current,
+    Other,
+}
+
+fn startup_command() -> Option<Vec<u16>> {
+    let exe = std::env::current_exe().ok()?;
+    Some(
+        [u16::from(b'"')]
+            .into_iter()
+            .chain(exe.as_os_str().encode_wide())
+            .chain(wide("\" --tray"))
+            .collect(),
+    )
+}
+
+fn matches_startup_command(value: &[u16], expected: &[u16]) -> bool {
+    let Some(value) = value.strip_suffix(&[0]) else {
+        return false;
+    };
+    let Some(expected) = expected.strip_suffix(&[0]) else {
+        return false;
+    };
+    // Both buffers live through the call, and the lengths exclude their terminators.
+    unsafe {
+        CompareStringOrdinal(
+            value.as_ptr(),
+            value.len() as i32,
+            expected.as_ptr(),
+            expected.len() as i32,
+            1,
+        ) == CSTR_EQUAL
+    }
+}
+
+pub unsafe fn startup_state() -> Startup {
+    let key = wide(RUN_KEY);
+    let name = wide(RUN_VALUE);
     let mut bytes = 0;
-    RegGetValueW(
+    if RegGetValueW(
         HKEY_CURRENT_USER,
-        wide(RUN_KEY).as_ptr(),
-        wide(RUN_VALUE).as_ptr(),
+        key.as_ptr(),
+        name.as_ptr(),
         RRF_RT_REG_SZ,
         null_mut(),
         null_mut(),
         &mut bytes,
-    ) == ERROR_SUCCESS
+    ) != ERROR_SUCCESS
+    {
+        return Startup::Disabled;
+    }
+    let Some(command) = startup_command() else {
+        return Startup::Other;
+    };
+    if bytes == 0 || bytes % 2 != 0 || bytes > 65_536 {
+        return Startup::Other;
+    }
+    let mut value = vec![0u16; bytes as usize / 2];
+    if RegGetValueW(
+        HKEY_CURRENT_USER,
+        key.as_ptr(),
+        name.as_ptr(),
+        RRF_RT_REG_SZ,
+        null_mut(),
+        value.as_mut_ptr().cast(),
+        &mut bytes,
+    ) != ERROR_SUCCESS
+    {
+        return Startup::Other;
+    }
+    value.truncate(bytes as usize / 2);
+    if matches_startup_command(&value, &command) {
+        Startup::Current
+    } else {
+        Startup::Other
+    }
 }
 
-pub unsafe fn set_startup(on: bool, exe: &str) -> bool {
+pub unsafe fn set_startup(on: bool) -> bool {
     let name = wide(RUN_VALUE);
     let key = wide(RUN_KEY);
     if !on {
         let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
         return r == ERROR_SUCCESS || r == ERROR_FILE_NOT_FOUND;
     }
-    if exe.is_empty() {
+    let Some(value) = startup_command() else {
         return false;
-    }
-    let value = wide(&format!("\"{exe}\" --tray"));
+    };
     RegSetKeyValueW(
         HKEY_CURRENT_USER,
         key.as_ptr(),
@@ -206,6 +248,58 @@ pub unsafe fn choose_app(h: HWND) -> Option<String> {
     String::from_utf16(&buffer[..len]).ok()
 }
 
-pub unsafe fn shortcut(h: HWND) -> u16 {
-    SendDlgItemMessageW(h, HOT, HKM_GETHOTKEY, 0, 0) as u16
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    #[test]
+    fn startup_command_distinguishes_the_current_copy_and_stale_paths() {
+        let current = wide(r#""C:\Apps\SOCD Desk\socd-desk.exe" --tray"#);
+        let same = wide(r#""c:\apps\SOCD Desk\SOCd-Desk.exe" --tray"#);
+        let moved = wide(r#""D:\Portable\socd-desk.exe" --tray"#);
+        let missing_argument = wide(r#""C:\Apps\SOCD Desk\socd-desk.exe""#);
+        assert!(matches_startup_command(&same, &current));
+        assert!(!matches_startup_command(&moved, &current));
+        assert!(!matches_startup_command(&missing_argument, &current));
+        assert!(!matches_startup_command(&same[..same.len() - 1], &current));
+    }
+
+    #[test]
+    fn failed_replacement_preserves_settings_and_cleans_up() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("socd-settings-{}-{stamp}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(folder.clone());
+        let path = folder.join("settings.ini");
+        let prior = Config::default();
+        let next = Config {
+            enabled: false,
+            ..Config::default()
+        };
+        save(&path, &prior).unwrap();
+
+        let locked = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(save(&path, &next).is_err());
+        drop(locked);
+
+        assert_eq!(fs::read(&path).unwrap(), prior.encode());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        save(&path, &next).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), next.encode());
+    }
 }

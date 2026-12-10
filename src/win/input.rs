@@ -5,7 +5,7 @@ use super::{
     own_level, qpc, wide,
 };
 use crate::{
-    config::Config,
+    config::{Config, Scope},
     engine::Mode,
     runtime::{Action, Bindings, Edge, State},
 };
@@ -33,7 +33,7 @@ const _: () = assert!(std::mem::offset_of!(KBDLLHOOKSTRUCT, dwExtraInfo) == 16);
 const _: () = assert!(size_of::<INPUT>() == 40);
 
 const APPLY: u32 = WM_APP + 10;
-const RECONCILE: u32 = WM_APP + 11;
+pub(super) const RECONCILE: u32 = WM_APP + 11;
 const STOP: u32 = WM_APP + 12;
 pub const STATUS_EVENT: u32 = WM_APP + 13;
 const TIMER_HEALTH: usize = 1;
@@ -125,6 +125,7 @@ pub enum Surface {
 
 struct Profile {
     bindings: Bindings,
+    scope: Scope,
     apps: Vec<Vec<u16>>,
     enabled: bool,
     diagnostics: bool,
@@ -136,6 +137,7 @@ impl Profile {
     fn new(cfg: &Config, surface: Surface, generation: u64) -> Self {
         Self {
             bindings: cfg.bindings,
+            scope: cfg.scope,
             apps: cfg
                 .apps
                 .iter()
@@ -147,6 +149,22 @@ impl Profile {
             surface,
             generation,
         }
+    }
+
+    fn in_scope(&self, check_window: bool, path: Option<&[u16]>) -> bool {
+        check_window
+            || self.scope == Scope::Everywhere
+            || path.is_some_and(|path| {
+                self.apps.iter().any(|entry| unsafe {
+                    CompareStringOrdinal(
+                        path.as_ptr(),
+                        path.len() as i32,
+                        entry.as_ptr(),
+                        entry.len() as i32,
+                        1,
+                    ) == CSTR_EQUAL
+                })
+            })
     }
 }
 
@@ -434,14 +452,13 @@ unsafe fn refresh(force: bool, replace: bool) {
         GetWindowThreadProcessId(foreground, &mut pid);
         let own = pid == GetCurrentProcessId();
         let check_window = own && c.surface() == Surface::Check && foreground == c.notify;
-        let wants_path = !c.profile.apps.is_empty() && c.profile.enabled && !check_window;
+        let wants_path = c.profile.scope == Scope::Selected && !c.profile.apps.is_empty()
+            && c.profile.enabled && !check_window;
         let (level, path) = if desktop && pid != 0 {
             if own && !wants_path { (c.own_level, None) } else { inspect(pid, wants_path) }
         } else { (None, None) };
         let same_integrity = matches!((c.own_level, level), (Some(own), Some(other)) if own >= other) || (c.fixture && own);
-        let in_scope = check_window || c.profile.apps.is_empty() || path.is_some_and(|p| {
-            c.profile.apps.iter().any(|entry| CompareStringOrdinal(p.as_ptr(), p.len() as i32, entry.as_ptr(), entry.len() as i32, 1) == CSTR_EQUAL)
-        });
+        let in_scope = c.profile.in_scope(check_window, path.as_deref());
         // A release can be missed across a desktop boundary, and remapping
         // changes the meaning of the four physical bit positions.
         if desktop != c.desktop || c.input.bindings != c.profile.bindings {
@@ -456,8 +473,8 @@ unsafe fn refresh(force: bool, replace: bool) {
             else if !desktop { Status::Desktop }
             else if pid == 0 { Status::Outside }
             else if own && c.surface() == Surface::Settings { Status::Settings }
-            else if !same_integrity { Status::Privilege }
             else if !in_scope { Status::Outside }
+            else if !same_integrity { Status::Privilege }
             else if !c.fixture && remote { Status::Remote }
             else if !monitoring { Status::Monitoring }
             else if c.fixture { Status::Active }
@@ -1067,6 +1084,19 @@ mod tests {
     use super::*;
     use crate::win::monitor::classify_keyboards;
     use windows_sys::Win32::UI::Input::{RIM_TYPEHID, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
+    #[test]
+    fn selected_scope_requires_a_matching_executable_except_in_the_check_window() {
+        let mut cfg = Config::default();
+        let empty = Profile::new(&cfg, Surface::Home, 0);
+        assert!(!empty.in_scope(false, None));
+        assert!(empty.in_scope(true, None));
+        cfg.apps.push(r"C:/Games/Игра.exe".into());
+        let selected = Profile::new(&cfg, Surface::Home, 0);
+        let game: Vec<_> = r"c:\games\игра.EXE".encode_utf16().collect();
+        let other: Vec<_> = r"C:\Windows\notepad.exe".encode_utf16().collect();
+        assert!(selected.in_scope(false, Some(&game)));
+        assert!(!selected.in_scope(false, Some(&other)));
+    }
     #[test]
     fn laptop_receiver_and_shared_keys() {
         let topology = Topology::Ambiguous(3);

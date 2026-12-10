@@ -1,0 +1,131 @@
+name: Sign and attest tagged Windows build
+on:
+  workflow_dispatch:
+    inputs:
+      verified_run_id:
+        description: Successful SOCD Desk Windows run for the release tag
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  sign:
+    if: startsWith(github.ref, 'refs/tags/v') && vars.SOCD_SIGNING_PROVIDER == 'azure'
+    runs-on: windows-2022
+    environment: signing
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Identify the verified build
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERIFIED_RUN_ID: ${{ inputs.verified_run_id }}
+        run: |
+          if ($env:VERIFIED_RUN_ID -notmatch '^[0-9]+$') { throw 'Invalid workflow run ID' }
+          $runJson = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:VERIFIED_RUN_ID"
+          if ($LASTEXITCODE) { throw 'Could not read the verified run' }
+          $run = $runJson | ConvertFrom-Json
+          $commit = (git rev-parse HEAD).Trim()
+          if ($run.path -ne '.github/workflows/windows.yml' -or
+              $run.conclusion -ne 'success' -or $run.head_sha -ne $commit) {
+            throw 'The verified run must be a successful Windows build of this tag'
+          }
+      - uses: actions/download-artifact@v4
+        with:
+          name: SOCD-Desk-portable
+          path: checked/portable
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.verified_run_id }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: SOCD-Desk-evidence
+          path: checked/evidence
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.verified_run_id }}
+      - name: Extract the exact verified executable
+        shell: pwsh
+        run: |
+          python tools/verified-exe.py checked/portable checked/evidence (git rev-parse HEAD) socd-desk.exe
+          exit $LASTEXITCODE
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\socd-desk.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - shell: pwsh
+        run: |
+          $signature = Get-AuthenticodeSignature socd-desk.exe
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+            throw 'Signature or timestamp verification failed'
+          }
+          python tools/package.py --signed
+          exit $LASTEXITCODE
+      - uses: actions/attest-build-provenance@v3
+        id: provenance
+        continue-on-error: ${{ github.event.repository.private }}
+        with:
+          subject-path: |
+            socd-desk.exe
+            delivery/*.zip
+      - name: Record attestation outcome
+        shell: pwsh
+        env:
+          ATTESTATION_OUTCOME: ${{ steps.provenance.outcome }}
+          ATTESTATION_URL: ${{ steps.provenance.outputs.attestation-url }}
+        run: |
+          "outcome=$env:ATTESTATION_OUTCOME", "url=$env:ATTESTATION_URL" | Set-Content delivery/attestation.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOCD-Desk-signing-intermediate
+          path: delivery/
+  smoke:
+    needs: sign
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: SOCD-Desk-signing-intermediate
+          path: signed
+      - shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem signed -Filter '*-signed-Windows-x64.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one signed ZIP' }
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath smoke
+          $hashes = Get-Content signed/SHA256SUMS.txt
+          $expected = @(
+            "$((Get-FileHash $zip[0].FullName).Hash.ToLowerInvariant())  $($zip[0].Name)",
+            "$((Get-FileHash ./smoke/socd-desk.exe).Hash.ToLowerInvariant())  socd-desk.exe"
+          )
+          if (Compare-Object $expected $hashes) { throw 'Signed package checksum mismatch' }
+          $signature = Get-AuthenticodeSignature ./smoke/socd-desk.exe
+          if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+            throw 'Signed package does not validate on the smoke runner'
+          }
+          $p = Start-Process ./smoke/socd-desk.exe '--render-all smoke/renders' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw 'Signed candidate did not render' }
+          python tools/check-renders.py smoke/renders
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy RemoteSigned -File ./tools/capture-window.ps1 -Exe ./smoke/socd-desk.exe -Out ./smoke/first-launch.png
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SOCD-Desk-signed
+          path: signed/
